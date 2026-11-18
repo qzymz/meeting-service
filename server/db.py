@@ -40,6 +40,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     segments_json TEXT,
     worker_meta TEXT,
     summary_json TEXT,
+    speaker_names TEXT,
     error TEXT
 );
 
@@ -57,7 +58,7 @@ FAILED = "failed"
 TASK_COLUMNS = (
     "id, user_id, status, original_filename, audio_ext, size_bytes, duration_sec, "
     "created_at, updated_at, claimed_by, lease_until, attempts, transcript_text, "
-    "segments_json, worker_meta, summary_json, error"
+    "segments_json, worker_meta, summary_json, speaker_names, error"
 )
 
 
@@ -78,6 +79,14 @@ class Database:
         with self._lock, self._conn:
             self._conn.execute("PRAGMA journal_mode=WAL")
             self._conn.executescript(SCHEMA)
+            self._migrate()
+
+    def _migrate(self) -> None:
+        """Lightweight column migrations: CREATE TABLE IF NOT EXISTS cannot add
+        columns to an existing table, so patch old databases in place."""
+        cols = {r[1] for r in self._conn.execute("PRAGMA table_info(tasks)")}
+        if "speaker_names" not in cols:
+            self._conn.execute("ALTER TABLE tasks ADD COLUMN speaker_names TEXT")
 
     def close(self) -> None:
         with self._lock:
@@ -249,6 +258,27 @@ class Database:
                 "UPDATE tasks SET status = ?, summary_json = ?, error = NULL, updated_at = ? WHERE id = ?",
                 (READY, json_dumps(summary), utcnow(), task_id),
             )
+
+    def mark_refining(self, task_id: int) -> bool:
+        """Flip a ready task back to refining (re-run of LLM minutes).
+
+        The status guard doubles as a lock: concurrent callers race on the
+        UPDATE and only the first one wins.
+        """
+        with self._lock, self._conn:
+            cur = self._conn.execute(
+                "UPDATE tasks SET status = ?, updated_at = ? WHERE id = ? AND status = ?",
+                (REFINING, utcnow(), task_id, READY),
+            )
+            return cur.rowcount > 0
+
+    def set_speaker_names(self, task_id: int, names: dict[str, str]) -> bool:
+        with self._lock, self._conn:
+            cur = self._conn.execute(
+                "UPDATE tasks SET speaker_names = ?, updated_at = ? WHERE id = ?",
+                (json_dumps(names), utcnow(), task_id),
+            )
+            return cur.rowcount > 0
 
     def mark_failed(self, task_id: int, error: str, from_statuses: tuple[str, ...] = (PENDING, PROCESSING)) -> bool:
         with self._lock, self._conn:

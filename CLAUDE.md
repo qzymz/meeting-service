@@ -1,0 +1,74 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+## 项目概述
+
+三端会议转写系统的「公网服务器」部分（FastAPI + SQLite 任务队列）：用户端上传录音 → 服务器入队 → GPU 模型端（worker）轮询认领并转写 → 服务器可选 LLM 生成纪要。用户端与模型端都无需公网 IP，只做出站连接。
+
+核心约束：**服务器端零 AI 计算、零 torch 依赖**（1核1G VPS 可跑）。torch / transformers / MOSS 模型包只存在于 worker 所在的 GPU 机器，`worker/main.py` 通过 try-import 在缺少模型包时直接退出并提示安装方法。
+
+## 常用命令
+
+```bash
+# 安装依赖（服务端开发/测试）
+pip install -r requirements.txt        # fastapi + uvicorn + requests + numpy + soundfile
+
+# 前台跑服务器（调试）
+python run_server.py --host 0.0.0.0 --port 8000 [--data-dir data] [--worker-key <key>]
+
+# 端到端测试（唯一测试入口，非 pytest；真实服务器子进程 + 假 worker，无需 GPU）
+python test_e2e.py                     # 端口 8912，数据目录用临时目录，含说话人改名/问答/MCP 共 72 项 check
+
+# 模型端 worker（GPU 机器，需先在同一 venv 安装 MOSS-Transcribe-Diarize）
+python -m worker.main --server http://<host>:8000 --worker-key <key> [--once]
+
+# 生产部署（Linux VPS，PM2 托管）
+bash deploy/deploy.sh                  # 首次：建 venv → 生成 env/meeting.env → PM2 启动
+bash deploy/deploy.sh status|logs|restart|stop|update
+```
+
+无 lint/format 配置。代码风格：Python 3.10+（用 `X | None` 语法）、stdlib 优先（认证、JSON、SQLite 均无额外依赖）、模块级 docstring 说明职责。
+
+## 架构
+
+### 任务状态机（server/db.py，唯一真相源）
+
+```
+pending --claim--> processing --result--> refining --refine()--> ready
+   ^                    |                                        |
+   +--- lease 超时回收 --+          pending/processing --failure--> failed
+```
+
+- 认领是单条 `UPDATE ... WHERE id = (SELECT ... LIMIT 1) RETURNING` 原子 SQL，同时把租约过期的 processing 任务捞回重派（`attempts + 1`），死掉的 worker 不会卡死队列。
+- `Database` 是单连接 + `threading.Lock` + WAL；FastAPI 线程池并发访问都过这把锁。跨机部署时才需要换 PostgreSQL。
+- 状态流转全部由 server 端点驱动（claim / result / failure），worker 只发 HTTP，不直接碰数据库语义。
+
+### server/app.py 的关键点
+
+- **模块底部 `app = create_app()`**：import 时即读环境变量建库，测试/部署靠子进程 env 传配置（PM2 经 `deploy/ecosystem.config.js` 读 `deploy/env/meeting.env`）。
+- worker key 逻辑：`MTD_WORKER_KEY` 为空时自动生成并持久化到 `<data_dir>/.worker_key`，重启不变。
+- 两套鉴权完全独立：用户端 `Authorization: Bearer <token>`（token 存 users 表，登录不改 token）；模型端 `X-Worker-Key` 单 key（泄露 = 可下载所有用户录音）。
+- 上传是流式写盘 + 边写边查大小上限（`MTD_MAX_UPLOAD_MB`），超限即删；音频落盘路径为 `data/audio/{task_id}{ext}`——用 task_id 而非原始文件名，天然无路径穿越；扩展名白名单在 `server/storage.py::ALLOWED_AUDIO_EXTS`。
+- **refine 同步跑在 `submit_result` 请求内**（`server/refine.py`）：说话人统计纯本地；LLM 纪要走 OpenAI 兼容接口（`MTD_LLM_*` 三项 env 全填才启用），失败只记 `llm_error` 不影响转写。注意 LLM timeout 120s > worker 侧 result POST timeout 60s，慢 LLM 会让 worker 误报失败——改超时时两边一起改。
+- 越权防护：所有 `/api/tasks*` 端点都比对 `row["user_id"] != user["id"]` → 403。
+- **说话人命名**（v1.1）：`tasks.speaker_names` 列存 `{"S01":"张帆"}` JSON（db.py `_migrate` 做轻量 ALTER 迁移）；`PATCH /api/tasks/{id}/speakers` 合并语义（空值清除，key 必须在 segments 中出现过）；`POST /api/tasks/{id}/refine` 重跑纪要（`mark_refining` 的状态守卫兼作重入锁），改名后由用户手动触发带真名重生成。
+- **会议问答**（v1.1）：`POST /api/tasks/{id}/ask` → `refine.answer_question()`——中文 2-gram 关键词选段（±1 邻居、12k 字符上限）+ LLM 答案带 [mm:ss] 引用；LLM 未配置/失败降级 `mode:"local"` 返回命中段落。
+- **MCP**（v1.1）：`server/mcp.py` 手写无状态 JSON-RPC（Streamable HTTP 子集，零新依赖）挂 `POST /mcp`；认证复用用户 Bearer token（数据范围=该用户）；7 工具见 `server/mcp.py::build_tools`。e2e 全链路在 test_e2e.py `[mcp]` 段。
+- 智能体资产：`skill/SKILL.md`（curl 工作流手册，复制到 ~/.claude/skills/ 即用）；可嵌入 Vue3 组件在 `D:\trae\组件\会议转写组件\`（与本网页端同源设计，改动 UI 时两边同步）。
+
+### worker/main.py（GPU 端）
+
+- 只做出站 HTTP：轮询 claim → 下载音频到 `work_dir` → MOSS 推理 → POST result → 删本地文件；失败走 `/failure` 上报。
+- 心跳在独立线程，每 `lease_seconds/3` 续租一次，与主流程解耦。
+- `max_new_tokens` 默认按音频时长自动：`clamp(duration × 18, 2048, 65536)`。
+- 模型懒加载（首个任务才 load），多 GPU 机器起多个 worker 进程即可并行消费（claim 原子性保证不重）。
+
+### client/
+
+- `client/web/index.html`：单文件网页用户端，由服务器挂在 `/` 直接返回（无前端构建步骤）。短录音（≤10 分钟）浏览器转 16kHz WAV 再上传；长录音直传原始压缩文件（worker 端 PyAV 解码）——浏览器整段解码 1 小时音频峰值内存 >1GB 会崩页且录音全丢，这是 `CONVERT_MAX_SEC` 门槛存在的原因；上传失败有「保存录音到本地」救援按钮。转码/直传逻辑与 `D:\trae\组件\会议转写组件\qmtg-vue.js` 为同源副本，改一处需同步另一处。
+- `client/android/`：仅有 README，安卓端是规划。
+
+## 环境变量（MTD_ 前缀）
+
+关键项：`MTD_DATA_DIR`（SQLite + 音频都在这）、`MTD_WORKER_KEY`、`MTD_LEASE_SECONDS`（默认 3600）、`MTD_MAX_UPLOAD_MB`（默认 500）、`MTD_HOST/PORT`、`MTD_LLM_BASE_URL / MTD_LLM_API_KEY / MTD_LLM_MODEL`。完整表见 README.md。

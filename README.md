@@ -15,7 +15,7 @@
 ```
 
 - **服务器零 AI 计算、零 torch 依赖**：1核 1G VPS 即可，只做 HTTP 中转 + 状态机 + 落盘；
-- 用户端网页由服务器直接挂载在 `/`，浏览器打开即用（录音自动转 16kHz WAV 上传）；
+- 用户端网页由服务器直接挂载在 `/`，浏览器打开即用（短录音浏览器内转 16kHz WAV；**超过 10 分钟的长录音直传原始压缩文件**，由模型端解码——浏览器整段解码 1 小时音频峰值内存超 1GB 会崩页丢录音。上传失败时页面提供「保存录音到本地」兜底）；
 - 任务状态机 `pending → processing → refining → ready`，原子认领 + 租约超时回收；
 - LLM 纪要可选：配置任意 OpenAI 兼容接口即自动生成会议纪要，失败不影响转写。
 - **超长音频自动切片**：超过 `--chunk-seconds`（默认 25 分钟）的录音在静音边界
@@ -144,8 +144,12 @@ worker 端参数（`python -m worker.main --help` 查看全部）：`--chunk-sec
 | GET | `/api/health` | 连通性检查 |
 | POST | `/api/auth/register` / `/api/auth/login` | `{username, password}` → `{token}` |
 | POST | `/api/tasks?filename=x.wav&duration=6.0` | 音频二进制体 → `{task_id}` |
-| GET | `/api/tasks` / `/api/tasks/{id}` | 任务列表 / 详情（ready 时含 transcript+summary） |
+| GET | `/api/tasks` / `/api/tasks/{id}` | 任务列表 / 详情（ready 时含 transcript+summary+speakers） |
 | GET | `/api/tasks/{id}/audio` | 下载原始音频 |
+| PATCH | `/api/tasks/{id}/speakers` | `{names: {"S01": "张帆"}}` 说话人改名（合并语义，空值清除） |
+| POST | `/api/tasks/{id}/refine` | 重跑 LLM 纪要（改名后带真名；llm_error 重试）。异步：refining→ready |
+| POST | `/api/tasks/{id}/ask` | `{question}` → 会议问答 `{mode, answer, citations[]}`（引用带时间戳；LLM 未配置降级 `mode:"local"`） |
+| DELETE | `/api/tasks/{id}` / `/api/tasks?scope=finished|all` | 删除任务（含音频） |
 
 模型端（`X-Worker-Key: <key>`）：
 
@@ -156,6 +160,29 @@ worker 端参数（`python -m worker.main --help` 查看全部）：`--chunk-sec
 | POST | `/worker/tasks/{id}/heartbeat` | 续租 |
 | POST | `/worker/tasks/{id}/result` | `{text, segments, duration_sec, worker_meta}` |
 | POST | `/worker/tasks/{id}/failure` | `{error}` |
+
+### MCP 端点（AI 客户端直连）
+
+`POST /mcp` — 内置无状态 MCP 服务器（Streamable HTTP，JSON-RPC 2.0），认证同用户 token。
+7 个工具：`list_tasks` / `get_task` / `get_transcript`（分页）/ `search_transcript` / `ask_meeting` / `rename_speakers` / `rerun_refine`。
+
+```bash
+claude mcp add --transport http meeting https://<部署地址>/mcp --header "Authorization: Bearer <token>"
+```
+
+完整文档见 `D:\trae\组件\会议转写组件\docs\MCP接入文档.md`（或仓库内等价副本）。
+
+### 智能体 Skill
+
+`skill/SKILL.md` 是给 Claude 等智能体用的操作手册（上传→轮询→取纪要→问答→改名全流程 curl 工作流 + MCP 配置）。安装：
+
+```bash
+cp -r skill/ ~/.claude/skills/meeting-service/
+```
+
+### 可嵌入组件
+
+`D:\trae\组件\会议转写组件\` 提供单文件 Vue3 SDK（`<q-meeting-notes>` 标签接入任意系统，含 demo 与接入指南），与本服务内置网页端同源设计。
 
 ## 生产环境注意事项
 

@@ -49,7 +49,10 @@ class _MockLLMHandler(BaseHTTPRequestHandler):
     def do_POST(self):
         length = int(self.headers.get("Content-Length", 0))
         body = json.loads(self.rfile.read(length) or b"{}")
-        mock_llm_state["last_prompt"] = body.get("messages", [{}])[0].get("content", "")
+        prompt = body.get("messages", [{}])[0].get("content", "")
+        mock_llm_state["last_prompt"] = prompt
+        if "SLOWLLM" in prompt:
+            time.sleep(1.5)  # keep a refine run in flight long enough to test the reentry lock
         payload = json.dumps(
             {"choices": [{"message": {"content": MOCK_SUMMARY}}]}
         ).encode("utf-8")
@@ -319,6 +322,145 @@ def run_tests():
     check("requeued task pending with cleared error", r["status"] == "pending" and r["error"] is None)
     r = requests.post(f"{BASE}/worker/tasks/{task4}/requeue", headers=WKEY)
     check("requeue non-failed rejected", r.status_code == 409)
+
+    # -- speaker renaming / re-refine / Q&A / MCP -------------------------
+    print("[speaker rename + re-refine]")
+    r = requests.post(
+        f"{BASE}/api/tasks",
+        params={"filename": "qa.wav", "duration": "5.0"},
+        data=make_wav(1), headers=AUTH,
+    )
+    task5 = r.json()["task_id"]
+    # claim until we hold task5 — older pending tasks (the requeued task4) come first
+    for _ in range(5):
+        claimed = requests.post(f"{BASE}/worker/claim", params={"worker_id": "w5"}, headers=WKEY).json()["task"]
+        if claimed and claimed["id"] == task5:
+            break
+        time.sleep(0.2)
+    check("claimed qa task", claimed and claimed["id"] == task5, json.dumps(claimed))
+    qa_segments = [
+        {"start": 0.2, "end": 2.0, "speaker": "S01", "text": "项目预算定在五十万。"},
+        {"start": 2.1, "end": 3.5, "speaker": "S02", "text": "预算没问题，下周开始采购。SLOWLLM"},
+        {"start": 3.6, "end": 5.0, "speaker": "S01", "text": "好，采购清单由李雷负责。"},
+    ]
+    requests.post(
+        f"{BASE}/worker/tasks/{task5}/result",
+        headers=WKEY,
+        json={
+            "text": "[0.2][S01]项目预算定在五十万。[2.0][2.1][S02]预算没问题，下周开始采购。SLOWLLM[3.5][3.6][S01]好，采购清单由李雷负责。[5.0]",
+            "segments": qa_segments,
+            "duration_sec": 5.0,
+        },
+    )
+    r = wait_ready(task5, AUTH)
+    check("qa task ready", r["status"] == "ready", r["status"])
+
+    r = requests.patch(
+        f"{BASE}/api/tasks/{task5}/speakers",
+        headers=AUTH, json={"names": {"S01": "张帆", "S02": "韩梅梅"}},
+    )
+    check("speakers renamed", r.status_code == 200 and r.json()["speaker_names"]["S01"] == "张帆", r.text)
+    r = requests.get(f"{BASE}/api/tasks/{task5}", headers=AUTH).json()
+    check("names in task payload", r["speaker_names"]["S02"] == "韩梅梅")
+    check("speakers view merges names", r["speakers"]["S01"]["name"] == "张帆" and r["speakers"]["S01"]["segments"] == 2)
+
+    r = requests.patch(
+        f"{BASE}/api/tasks/{task5}/speakers",
+        headers=AUTH, json={"names": {"S09": "nobody"}},
+    )
+    check("unknown speaker rejected", r.status_code == 400)
+    r = requests.patch(
+        f"{BASE}/api/tasks/{task5}/speakers",
+        headers={"Authorization": f"Bearer {other_tok}"}, json={"names": {"S01": "x"}},
+    )
+    check("cross-user rename forbidden", r.status_code == 403)
+
+    r = requests.post(f"{BASE}/api/tasks/{task5}/refine", headers=AUTH)
+    check("refine rerun accepted", r.status_code == 200 and r.json()["status"] == "refining", r.text)
+    mid_detail = requests.get(f"{BASE}/api/tasks/{task5}", headers=AUTH).json()
+    mid_status = mid_detail["status"]
+    mid_err = (mid_detail.get("summary") or {}).get("llm_error")
+    r = requests.post(f"{BASE}/api/tasks/{task5}/refine", headers=AUTH)
+    check("concurrent refine rejected", r.status_code == 409, f"got {r.status_code}: {r.text[:200]} mid={mid_status} err={mid_err}")
+    r = wait_ready(task5, AUTH)
+    check("task ready after rerun", r["status"] == "ready", r["status"])
+    check("rerun prompt used real names", "张帆" in mock_llm_state["last_prompt"], mock_llm_state["last_prompt"][:120])
+    check("stats carry names", r["summary"]["stats"]["speakers"][0].get("name") == "张帆")
+
+    print("[ask]")
+    r = requests.post(f"{BASE}/api/tasks/{task5}/ask", headers=AUTH, json={"question": "预算是多少？"})
+    j = r.json()
+    check("ask returns llm answer", r.status_code == 200 and j["mode"] == "llm" and j["answer"] == MOCK_SUMMARY, r.text[:200])
+    check("ask has citations", len(j["citations"]) >= 1)
+    check("ask citations carry names", any(c.get("name") == "张帆" for c in j["citations"]))
+    check("ask prompt carried matched segment", "五十万" in mock_llm_state["last_prompt"])
+    r = requests.post(f"{BASE}/api/tasks/{task4}/ask", headers=AUTH, json={"question": "x"})
+    check("ask on non-ready rejected", r.status_code == 409)
+
+    # local fallback without LLM env (unit-style, in-process)
+    saved_env = {k: os.environ.pop(k, None) for k in ("MTD_LLM_BASE_URL", "MTD_LLM_API_KEY", "MTD_LLM_MODEL")}
+    try:
+        from server import refine as refine_mod
+
+        res = refine_mod.answer_question("预算", qa_segments, {"S01": "张帆"})
+        check("ask local fallback", res["mode"] == "local" and res["citations"] and res["answer"] is None)
+    finally:
+        os.environ.update({k: v for k, v in saved_env.items() if v})
+
+    print("[mcp]")
+    def mcp(method, params=None, tok=token, req_id=1):
+        payload = {"jsonrpc": "2.0", "id": req_id, "method": method}
+        if params is not None:
+            payload["params"] = params
+        return requests.post(f"{BASE}/mcp", headers={"Authorization": f"Bearer {tok}"}, json=payload)
+
+    r = requests.post(f"{BASE}/mcp", json={"jsonrpc": "2.0", "id": 0, "method": "initialize"})
+    check("mcp requires auth", r.status_code == 401)
+
+    r = mcp("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "0"}})
+    j = r.json()
+    check("mcp initialize", j["result"]["protocolVersion"] == "2025-06-18", r.text[:200])
+    check("mcp serverInfo", j["result"]["serverInfo"]["name"] == "meeting-service")
+
+    r = requests.post(
+        f"{BASE}/mcp", headers={"Authorization": f"Bearer {token}"},
+        json={"jsonrpc": "2.0", "method": "notifications/initialized"},
+    )
+    check("mcp notification accepted", r.status_code == 202)
+
+    r = mcp("ping")
+    check("mcp ping", r.json()["result"] == {})
+    r = mcp("tools/list")
+    tools = r.json()["result"]["tools"]
+    check("mcp tool catalog", len(tools) == 7 and all(t.get("inputSchema") for t in tools), str(len(tools)))
+
+    def tool(name, arguments):
+        res = mcp("tools/call", {"name": name, "arguments": arguments})
+        body = res.json()["result"]
+        assert body.get("isError") is not True, body
+        return json.loads(body["content"][0]["text"])
+
+    body = tool("list_tasks", {"status": "ready"})
+    check("mcp list_tasks", any(t["id"] == task5 for t in body["tasks"]))
+    body = tool("get_task", {"task_id": task5})
+    check("mcp get_task has summary+names", body["speaker_names"]["S01"] == "张帆" and body["summary_text"] == MOCK_SUMMARY)
+    body = tool("get_transcript", {"task_id": task5, "limit": 2})
+    check("mcp get_transcript paged", body["total"] == 3 and body["returned"] == 2 and body["segments"][0]["name"] == "张帆")
+    body = tool("search_transcript", {"task_id": task5, "query": "采购"})
+    check("mcp search hits", body["hits"] >= 2 and any("李雷" in s["text"] for s in body["segments"]))
+    body = tool("ask_meeting", {"task_id": task5, "question": "谁负责采购清单？"})
+    check("mcp ask_meeting", body["mode"] == "llm" and body["answer"] == MOCK_SUMMARY)
+    body = tool("rename_speakers", {"task_id": task5, "names": {"S02": "莉莉"}})
+    check("mcp rename_speakers merges", body["speaker_names"] == {"S01": "张帆", "S02": "莉莉"}, json.dumps(body))
+
+    r = mcp("tools/call", {"name": "rename_speakers", "arguments": {"task_id": task5, "names": {"S99": "x"}}})
+    check("mcp tool error is isError", r.json()["result"].get("isError") is True)
+    r = mcp("tools/call", {"name": "get_task", "arguments": {"task_id": task5}}, tok=other_tok)
+    check("mcp hides other users' tasks", r.json()["result"].get("isError") is True)
+    r = mcp("bogus/method")
+    check("mcp unknown method", r.json()["error"]["code"] == -32601)
+    r = requests.get(f"{BASE}/mcp", headers=AUTH)
+    check("mcp get 405 (no sse)", r.status_code == 405)
 
 
 if __name__ == "__main__":

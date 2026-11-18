@@ -14,7 +14,8 @@ from pydantic import BaseModel
 
 from . import auth
 from .db import Database, PENDING, PROCESSING, REFINING, utcnow
-from .refine import refine
+from .mcp import register_mcp
+from .refine import answer_question, refine, speaker_stats
 from .storage import ALLOWED_AUDIO_EXTS, Storage
 
 CLIENT_INDEX = Path(__file__).resolve().parent.parent / "client" / "web" / "index.html"
@@ -45,6 +46,14 @@ class FailureBody(BaseModel):
     error: str
 
 
+class SpeakerNamesBody(BaseModel):
+    names: dict[str, str]
+
+
+class AskBody(BaseModel):
+    question: str
+
+
 def create_app() -> FastAPI:
     settings = Settings()
     settings.data_dir.mkdir(parents=True, exist_ok=True)
@@ -68,6 +77,7 @@ def create_app() -> FastAPI:
         allow_methods=["*"],
         allow_headers=["*"],
     )
+    register_mcp(app, db)
 
     # ----------------------------------------------------------- helpers
 
@@ -102,12 +112,18 @@ def create_app() -> FastAPI:
             "attempts": row["attempts"],
             "error": row["error"],
         }
+        names = json.loads(row.get("speaker_names") or "{}")
+        payload["speaker_names"] = names
         if include_result and row["status"] == "ready":
+            segments = json.loads(row["segments_json"] or "[]")
             payload["transcript"] = {
                 "text": row["transcript_text"],
-                "segments": json.loads(row["segments_json"] or "[]"),
+                "segments": segments,
             }
             payload["summary"] = json.loads(row["summary_json"] or "null")
+            payload["speakers"] = {
+                s["speaker"]: s for s in speaker_stats(segments, names)["speakers"]
+            }
         return payload
 
     # ----------------------------------------------------------- web client
@@ -211,6 +227,67 @@ def create_app() -> FastAPI:
             raise HTTPException(404, "Audio missing")
         return FileResponse(path, media_type="application/octet-stream", filename=row["original_filename"])
 
+    @app.patch("/api/tasks/{task_id}/speakers")
+    def rename_speakers(task_id: int, body: SpeakerNamesBody, user: dict = Depends(current_user)):
+        row = task_or_404(task_id)
+        if row["user_id"] != user["id"]:
+            raise HTTPException(403, "Not your task")
+        segments = json.loads(row["segments_json"] or "[]")
+        known = {seg.get("speaker", "?") for seg in segments}
+        unknown = [k for k in body.names if k not in known]
+        if unknown:
+            raise HTTPException(400, f"Unknown speakers: {unknown} (task has {sorted(known)})")
+        # merge semantics: provided keys update, empty values clear
+        merged = json.loads(row.get("speaker_names") or "{}")
+        for k, v in body.names.items():
+            v = v.strip()[:40]
+            if v:
+                merged[k] = v
+            else:
+                merged.pop(k, None)
+        if not db.set_speaker_names(task_id, merged):
+            raise HTTPException(404, "Task not found")
+        return {"task_id": task_id, "speaker_names": merged}
+
+    @app.post("/api/tasks/{task_id}/refine")
+    def rerun_refine(task_id: int, user: dict = Depends(current_user)):
+        """Re-run LLM minutes on the stored transcript (e.g. after renaming
+        speakers, or to retry a task whose first LLM call failed)."""
+        row = task_or_404(task_id)
+        if row["user_id"] != user["id"]:
+            raise HTTPException(403, "Not your task")
+        if row["status"] != "ready" or not row["transcript_text"]:
+            raise HTTPException(409, f"Task in status '{row['status']}', only ready tasks can be refined")
+        if not db.mark_refining(task_id):  # status guard doubles as a reentry lock
+            raise HTTPException(409, "Refine already running")
+
+        segments = json.loads(row["segments_json"] or "[]")
+        names = json.loads(row.get("speaker_names") or "{}")
+
+        def _finish():
+            try:
+                summary = refine(row["transcript_text"], segments, names)
+            except Exception as exc:
+                summary = {"stats": None, "summary_text": None, "llm_model": None, "llm_error": str(exc)}
+            db.mark_ready(task_id, summary)
+
+        threading.Thread(target=_finish, daemon=True, name=f"refine2-{task_id}").start()
+        return {"status": REFINING}
+
+    @app.post("/api/tasks/{task_id}/ask")
+    def ask_my_task(task_id: int, body: AskBody, user: dict = Depends(current_user)):
+        row = task_or_404(task_id)
+        if row["user_id"] != user["id"]:
+            raise HTTPException(403, "Not your task")
+        if row["status"] != "ready":
+            raise HTTPException(409, f"Task in status '{row['status']}', ask needs a ready task")
+        question = body.question.strip()
+        if not question:
+            raise HTTPException(400, "Empty question")
+        segments = json.loads(row["segments_json"] or "[]")
+        names = json.loads(row.get("speaker_names") or "{}")
+        return answer_question(question, segments, names)
+
     # ----------------------------------------------------------- worker API
 
     @app.post("/worker/claim")
@@ -257,7 +334,8 @@ def create_app() -> FastAPI:
         # returns immediately — slow LLMs must not look like failed uploads.
         def _finish():
             try:
-                summary = refine(body.text, body.segments)
+                names = json.loads(row.get("speaker_names") or "{}")
+                summary = refine(body.text, body.segments, names)
             except Exception as exc:  # transcript is already safe; never lose it
                 summary = {"stats": None, "summary_text": None, "llm_model": None, "llm_error": str(exc)}
             db.mark_ready(task_id, summary)

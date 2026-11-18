@@ -1,0 +1,105 @@
+---
+name: meeting-service
+description: 上传会议录音并获取转写、说话人分离、AI 纪要与会议问答。触发词：会议录音、转写、会议纪要、meeting、transcribe、上传音频。通过 REST API 或 MCP 操作 meeting-service 服务器。
+---
+
+# meeting-service 智能体操作手册
+
+三端会议转写系统：录音上传到服务器 → GPU worker 认领转写（说话人分离 S01/S02…）→ LLM 生成纪要。本 skill 让你（智能体）替用户完成全流程：上传、查状态、取结果、问答、给说话人改名。
+
+## 配置（必读）
+
+需要两个环境变量（问用户要，或让用户设置）：
+
+```bash
+MTDS_URL    # 服务器地址，如 https://www.oaas.tech/meeting 或 http://127.0.0.1:8000
+MTDS_TOKEN  # 用户 Bearer token（网页端注册/登录获得，等同于账号权限）
+```
+
+两者缺一时**先问用户**，不要猜测。所有 curl 都带 `-H "Authorization: Bearer $MTDS_TOKEN"`。
+
+## 核心工作流
+
+### 1. 上传音频/视频
+
+```bash
+curl -sS -X POST "$MTDS_URL/api/tasks?filename=$(basename FILE)&duration=SEC" \
+  -H "Authorization: Bearer $MTDS_TOKEN" --data-binary @FILE
+# → {"task_id": N, "status": "pending", ...}
+```
+
+- 文件名带扩展名（白名单：wav/mp3/m4a/aac/ogg/opus/flac/webm/mp4/mkv/mov）
+- duration 可选（秒）；不知道就不传
+- 上限默认 500MB
+
+### 2. 轮询状态
+
+```bash
+curl -sS "$MTDS_URL/api/tasks/N" -H "Authorization: Bearer $MTDS_TOKEN"
+```
+
+状态机：`pending`（排队）→ `processing`（GPU 转写）→ `refining`（LLM 纪要）→ `ready`；失败为 `failed`（`error` 字段有原因）。
+**轮询节奏：每 15~30 秒查一次**。转写耗时约为音频时长的 1/5~1/2（视 GPU）；28 分钟音频实测约 11 分钟。`pending` 长时间不动 = GPU worker 不在线，向用户报告而不是死等。
+
+### 3. 取结果（status=ready 后）
+
+```bash
+curl -sS "$MTDS_URL/api/tasks/N" -H "Authorization: Bearer $MTDS_TOKEN"
+# 关键字段：
+#   transcript.segments[]  {start, end, speaker: "S01", text}   转写分段
+#   summary.summary_text    AI 纪要（markdown，## 会议纪要/关键决定/待办事项）
+#   summary.stats.speakers  说话人统计（段数/时长/占比）
+#   speakers                {S01: {name, segments, speech_sec, share}}
+```
+
+纪要推荐另存为 markdown 文件交付（如 `会议纪要-<日期>.md`），在开头附说话人统计表。转写导出 SRT/JSON 可在网页端点按钮。
+
+### 4. 会议问答（带时间戳引用）
+
+```bash
+curl -sS -X POST "$MTDS_URL/api/tasks/N/ask" \
+  -H "Authorization: Bearer $MTDS_TOKEN" -H "Content-Type: application/json" \
+  -d '{"question": "预算定了多少？"}'
+# → {mode: "llm", answer: "…[03:15]…", citations: [{start, speaker, name, text}…], model}
+```
+
+`mode:"local"` 表示 LLM 未启用，`citations` 仍是关键词命中的原文段落。同步接口最长约 3 分钟。
+
+### 5. 给说话人改名（S01 → 真名）
+
+```bash
+curl -sS -X PATCH "$MTDS_URL/api/tasks/N/speakers" \
+  -H "Authorization: Bearer $MTDS_TOKEN" -H "Content-Type: application/json" \
+  -d '{"names": {"S01": "张帆", "S02": "李雷"}}'
+```
+
+判断谁是谁：读 `transcript.segments` 开头几段 + 每人最长的几段发言内容，结合用户提示（如"主讲人是张总"）。改名后**建议重跑纪要**（名字会进入纪要）：
+
+```bash
+curl -sS -X POST "$MTDS_URL/api/tasks/N/refine" -H "Authorization: Bearer $MTDS_TOKEN"
+# 异步：状态 ready→refining→ready，之后重新取结果
+```
+
+## MCP 接入（可选，更顺手）
+
+服务器内置 MCP 端点（与 REST 同一 token、同一数据范围）：
+
+```bash
+claude mcp add --transport http meeting "$MTDS_URL/mcp" \
+  --header "Authorization: Bearer $MTDS_TOKEN"
+```
+
+工具：`list_tasks` / `get_task` / `get_transcript`（分页）/ `search_transcript` / `ask_meeting` / `rename_speakers` / `rerun_refine`。
+典型链路：`list_tasks` → `get_task` → 需要原文时 `get_transcript`/`search_transcript` → `ask_meeting`。
+
+## 已知行为
+
+- 超长音频自动按静音边界分块转写；worker 未装 resemblyzer 时跨块说话人不合并（S03/S04 可能与 S01 是同一人）
+- 单块转写有 token 上限，约 24 分钟以上音频中间可能缺几分钟（分段列表时间戳不连续可辨识）
+- LLM 纪要失败不影响转写（`summary.llm_error` 记原因），可 POST refine 重试
+- 所有操作仅限 token 所属用户的任务，403 = 越权或 token 失效（让用户重新登录网页端拿新 token）
+
+## 任务失败处理
+
+- `failed` + error 含 "download"/"timeout"：网络抖动，让用户在网页端重排队（或你调用 worker requeue 流程，需要 worker key，一般没有——直接报告用户）
+- 长期 `pending`：GPU worker 掉线，报告用户

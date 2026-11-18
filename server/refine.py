@@ -1,10 +1,11 @@
 """Post-transcription refinement: built-in speaker statistics plus an
-optional LLM summary through any OpenAI-compatible chat-completions API.
+optional LLM summary and Q&A through any OpenAI-compatible chat-completions API.
 """
 
 from __future__ import annotations
 
 import os
+import re
 
 SUMMARY_PROMPT = (
     "你是一名专业的会议记录员。下面是一场会议/对话的带说话人标签的转写记录，"
@@ -15,7 +16,18 @@ SUMMARY_PROMPT = (
     "只依据转写内容总结，不要编造。转写记录：\n\n"
 )
 
+QA_PROMPT = (
+    "你是一名会议助手。下面是一场会议的带时间戳转写片段（格式 [mm:ss][说话人]内容）。"
+    "请只依据这些片段回答用户的问题，不要编造片段中没有的内容。\n"
+    "回答要求：\n"
+    "1. 先直接给出答案；\n"
+    "2. 答案中引用原话时标注时间戳，格式 [mm:ss]；\n"
+    "3. 片段中没有足够信息时，明确说明「转写片段中未提及」。\n\n"
+    "转写片段：\n\n{payload}\n\n用户的问题：{question}"
+)
+
 DEFAULT_MAX_CHARS = 24000
+QA_MAX_PAYLOAD_CHARS = 12000
 
 
 def _truncate(text: str, max_chars: int) -> str:
@@ -32,7 +44,8 @@ def _truncate(text: str, max_chars: int) -> str:
     )
 
 
-def speaker_stats(segments: list[dict]) -> dict:
+def speaker_stats(segments: list[dict], speaker_names: dict[str, str] | None = None) -> dict:
+    names = speaker_names or {}
     per_speaker: dict[str, dict] = {}
     total = 0.0
     for seg in segments:
@@ -40,7 +53,12 @@ def speaker_stats(segments: list[dict]) -> dict:
         total += dur
         entry = per_speaker.setdefault(
             seg.get("speaker", "?"),
-            {"speaker": seg.get("speaker", "?"), "segments": 0, "speech_sec": 0.0},
+            {
+                "speaker": seg.get("speaker", "?"),
+                "segments": 0,
+                "speech_sec": 0.0,
+                "name": names.get(seg.get("speaker", "?"), ""),
+            },
         )
         entry["segments"] += 1
         entry["speech_sec"] += dur
@@ -55,21 +73,46 @@ def speaker_stats(segments: list[dict]) -> dict:
     }
 
 
-def _llm_summary(text: str, base_url: str, api_key: str, model: str) -> str:
+def apply_speaker_names(text: str, speaker_names: dict[str, str] | None) -> str:
+    """Rewrite [S01]-style labels in a transcript to [名字] when a name is set."""
+    if not speaker_names:
+        return text
+    mapping = {k: v for k, v in speaker_names.items() if v}
+    if not mapping:
+        return text
+    return re.sub(
+        r"\[(" + "|".join(re.escape(k) for k in mapping) + r")\]",
+        lambda m: f"[{mapping[m.group(1)]}]",
+        text,
+    )
+
+
+def llm_configured() -> bool:
+    return bool(
+        os.environ.get("MTD_LLM_BASE_URL", "").strip()
+        and os.environ.get("MTD_LLM_API_KEY", "").strip()
+        and os.environ.get("MTD_LLM_MODEL", "").strip()
+    )
+
+
+def _llm_chat(prompt: str, max_tokens_default: str = "131072") -> str:
     import requests
 
+    base_url = os.environ.get("MTD_LLM_BASE_URL", "").strip()
+    api_key = os.environ.get("MTD_LLM_API_KEY", "").strip()
+    model = os.environ.get("MTD_LLM_MODEL", "").strip()
     resp = requests.post(
         f"{base_url.rstrip('/')}/chat/completions",
         headers={"Authorization": f"Bearer {api_key}"},
         json={
             "model": model,
-            "messages": [{"role": "user", "content": SUMMARY_PROMPT + text}],
+            "messages": [{"role": "user", "content": prompt}],
             "temperature": 0.2,
             # thinking models burn budget on reasoning_content first; without an
             # explicit generous cap the API default can exhaust tokens before
             # producing any visible content (verified on glm-5.3-flash via q-api).
             # ceiling probed on q-api: max_tokens valid range is [1,131072] (glm-5.3-flash 128K max output)
-            "max_tokens": int(os.environ.get("MTD_LLM_MAX_TOKENS", "131072")),
+            "max_tokens": int(os.environ.get("MTD_LLM_MAX_TOKENS", max_tokens_default)),
         },
         timeout=180,
     )
@@ -80,17 +123,121 @@ def _llm_summary(text: str, base_url: str, api_key: str, model: str) -> str:
     return content
 
 
-def refine(transcript_text: str, segments: list[dict]) -> dict:
-    summary = {"stats": speaker_stats(segments), "summary_text": None, "llm_model": None}
-    base_url = os.environ.get("MTD_LLM_BASE_URL", "").strip()
-    api_key = os.environ.get("MTD_LLM_API_KEY", "").strip()
-    model = os.environ.get("MTD_LLM_MODEL", "").strip()
-    if base_url and api_key and model and transcript_text.strip():
-        try:
-            max_chars = int(os.environ.get("MTD_LLM_MAX_CHARS", str(DEFAULT_MAX_CHARS)))
-            payload = _truncate(transcript_text, max_chars)
-            summary["summary_text"] = _llm_summary(payload, base_url, api_key, model)
-            summary["llm_model"] = model
-        except Exception as exc:  # LLM is best-effort; transcript stays available
-            summary["llm_error"] = str(exc)
+def _llm_summary(text: str) -> str:
+    return _llm_chat(SUMMARY_PROMPT + text)
+
+
+# ------------------------------------------------------------------ Q&A
+
+_CJK_PAIR = re.compile(r"[一-鿿]{2}")
+_WORD = re.compile(r"[A-Za-z0-9_\-]{2,}")
+
+
+def _question_terms(question: str) -> list[str]:
+    """Chinese 2-grams plus latin/digit words — crude but dependency-free."""
+    terms = _CJK_PAIR.findall(question)
+    terms += _WORD.findall(question)
+    seen: set[str] = set()
+    out = []
+    for t in terms:
+        if t.lower() not in seen:
+            seen.add(t.lower())
+            out.append(t)
+    return out
+
+
+def select_segments(question: str, segments: list[dict], max_chars: int = QA_MAX_PAYLOAD_CHARS) -> list[int]:
+    """Pick indices of segments relevant to the question: keyword-overlap
+    scoring, hits plus their neighbours, bounded by a character budget.
+    Falls back to head+tail segments when nothing matches."""
+    terms = _question_terms(question)
+    scored: list[tuple[float, int]] = []
+    for i, seg in enumerate(segments):
+        text = seg.get("text", "") or ""
+        score = 0.0
+        for t in terms:
+            if t in text:
+                score += len(t)
+        if score > 0:
+            scored.append((score, i))
+    if not scored:
+        head = list(range(min(3, len(segments))))
+        tail = list(range(max(0, len(segments) - 3), len(segments)))
+        return sorted(set(head + tail))
+    scored.sort(key=lambda p: -p[0])
+    picked: set[int] = set()
+    budget = 0
+    for _, i in scored:
+        for j in (i - 1, i, i + 1):
+            if 0 <= j < len(segments) and j not in picked:
+                text = segments[j].get("text", "") or ""
+                if budget + len(text) > max_chars and picked:
+                    break
+                picked.add(j)
+                budget += len(text)
+    return sorted(picked)
+
+
+def _fmt_ts(sec: float) -> str:
+    s = int(sec)
+    return f"{s // 60:02d}:{s % 60:02d}"
+
+
+def answer_question(
+    question: str,
+    segments: list[dict],
+    speaker_names: dict[str, str] | None = None,
+) -> dict:
+    """Answer a question about one meeting. LLM-backed when configured,
+    keyword-matched segments as the local fallback."""
+    names = speaker_names or {}
+    indices = select_segments(question, segments)
+    citations = [
+        {
+            "start": segments[i].get("start", 0),
+            "end": segments[i].get("end", 0),
+            "speaker": segments[i].get("speaker", "?"),
+            "name": names.get(segments[i].get("speaker", "?"), ""),
+            "text": segments[i].get("text", ""),
+        }
+        for i in indices
+    ]
+    if not llm_configured():
+        return {"mode": "local", "answer": None, "citations": citations, "model": None}
+    try:
+        payload = "\n".join(
+            f"[{_fmt_ts(c['start'])}][{c['name'] or c['speaker']}]{c['text']}"
+            for c in citations
+        )
+        answer = _llm_chat(QA_PROMPT.format(payload=payload, question=question), "8192")
+        return {"mode": "llm", "answer": answer, "citations": citations, "model": os.environ["MTD_LLM_MODEL"]}
+    except Exception as exc:  # graceful degradation — citations are still useful
+        return {
+            "mode": "local",
+            "answer": None,
+            "citations": citations,
+            "model": None,
+            "llm_error": str(exc),
+        }
+
+
+def refine(
+    transcript_text: str,
+    segments: list[dict],
+    speaker_names: dict[str, str] | None = None,
+) -> dict:
+    summary = {
+        "stats": speaker_stats(segments, speaker_names),
+        "summary_text": None,
+        "llm_model": None,
+    }
+    if transcript_text.strip():
+        payload_text = apply_speaker_names(transcript_text, speaker_names)
+        if llm_configured():
+            try:
+                max_chars = int(os.environ.get("MTD_LLM_MAX_CHARS", str(DEFAULT_MAX_CHARS)))
+                summary["summary_text"] = _llm_summary(_truncate(payload_text, max_chars))
+                summary["llm_model"] = os.environ["MTD_LLM_MODEL"]
+            except Exception as exc:  # LLM is best-effort; transcript stays available
+                summary["llm_error"] = str(exc)
     return summary
