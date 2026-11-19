@@ -322,6 +322,16 @@ function enterMain() {
   $("whoami").classList.remove("hidden");
   refreshList();
   pollTimer = setInterval(refreshList, 4000);
+  // 链接带 rec=1 时自动开录（一次性；麦克风权限首访会弹窗）
+  if (window._wantRec && !window._recTriggered) {
+    window._recTriggered = true;
+    setTimeout(() => {
+      if (!(mediaRecorder && mediaRecorder.state === "recording")) {
+        $("btnRec").click();
+        toast("已按链接参数自动开始录音");
+      }
+    }, 500);
+  }
 }
 
 $("btnLogin").onclick = () => doAuth(false);
@@ -831,10 +841,12 @@ $("btnJSON").onclick = () => {
 };
 
 // ------------------------------------------------------------------- init
-// token 引导桥：地址栏 #token=xxx&u=名字 → 校验 → 写入 localStorage → 立即抹掉地址
+// token 引导桥：地址栏 #token=xxx&u=名字&rec=1 → 校验 → 写入 localStorage → 立即抹掉地址
 // （hash 不进服务器日志，replaceState 后也不留浏览器历史；供技能/智能体"跳网页录音"免登录用）
+// rec=1：进入主界面后自动开始录音（麦克风权限首访会弹窗，用户允许一次后免打扰）
 (async function bootstrapToken() {
   const params = new URLSearchParams(location.hash.slice(1));
+  window._wantRec = params.get("rec") === "1";   // 同步读取：两种进入主界面的路径都要能看到
   const t = params.get("token");
   if (!t) return;
   history.replaceState(null, "", location.pathname + location.search);  // 先抹地址再校验
