@@ -28,6 +28,9 @@ class Settings:
         self.lease_seconds = int(os.environ.get("MTD_LEASE_SECONDS", "3600"))
         self.max_upload_bytes = int(os.environ.get("MTD_MAX_UPLOAD_MB", "500")) * 1024 * 1024
         self.worker_key_file = self.data_dir / ".worker_key"
+        # OAAS 账户委托：设为平台登录端点（如 http://127.0.0.1:3003/__api/auth_login_apikey）
+        # 后，账密一律由平台校验（PostgreSQL users + bcrypt），本服务不再接受注册。
+        self.auth_proxy_url = os.environ.get("MTD_AUTH_PROXY_URL", "").strip()
 
 
 class RegisterBody(BaseModel):
@@ -100,6 +103,26 @@ def create_app() -> FastAPI:
             raise HTTPException(404, "Task not found")
         return dict(row)
 
+    def _platform_login(username: str, password: str) -> tuple[bool, str, str]:
+        """Delegate the credential check to the OAAS platform. Passwords are
+        never stored here — they live only for the lifetime of this call."""
+        import requests
+
+        try:
+            resp = requests.post(
+                settings.auth_proxy_url,
+                json={"username": username, "password": password},
+                timeout=8,
+            )
+            data = resp.json()
+        except (requests.RequestException, ValueError):
+            return False, "", "账号平台（OAAS）暂时不可达，请稍后再试"
+        if resp.status_code == 200 and data.get("success"):
+            name = str((data.get("user") or {}).get("username") or username).strip()
+            if name:
+                return True, name, ""
+        return False, "", str(data.get("error") or "用户名或密码错误")
+
     def task_to_json(row: dict, include_result: bool = True) -> dict:
         payload = {
             "id": row["id"],
@@ -134,12 +157,19 @@ def create_app() -> FastAPI:
 
     @app.get("/api/health")
     def health():
-        return {"ok": True, "service": "meeting-service"}
+        return {
+            "ok": True,
+            "service": "meeting-service",
+            # 委托模式下注册关闭，前端据此隐藏注册入口
+            "registration_open": not settings.auth_proxy_url,
+        }
 
     # ----------------------------------------------------------- auth API
 
     @app.post("/api/auth/register")
     def register(body: RegisterBody):
+        if settings.auth_proxy_url:
+            raise HTTPException(403, "注册已关闭：请使用 OAAS 平台账号登录")
         if len(body.username) < 2 or len(body.password) < 6:
             raise HTTPException(400, "username >= 2 chars, password >= 6 chars")
         if db.get_user_by_username(body.username) is not None:
@@ -150,6 +180,17 @@ def create_app() -> FastAPI:
 
     @app.post("/api/auth/login")
     def login(body: RegisterBody):
+        if settings.auth_proxy_url:
+            # OAAS 委托模式：账密交平台校验；本地只按 username 维护身份记录（无密码），
+            # token 首次登录即固定 —— 已配好的 MCP/组件代理不因重新登录而失效。
+            ok, name, err = _platform_login(body.username, body.password)
+            if not ok:
+                raise HTTPException(401, err)
+            row = db.get_user_by_username(name)
+            if row is None:
+                db.create_user(name, "", auth.new_token())
+                row = db.get_user_by_username(name)
+            return {"username": row["username"], "token": row["token"]}
         row = db.get_user_by_username(body.username)
         if row is None or not auth.verify_password(body.password, row["password_hash"]):
             raise HTTPException(401, "Invalid credentials")

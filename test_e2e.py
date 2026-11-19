@@ -137,6 +137,64 @@ def stop_server():
             SERVER.kill()
 
 
+# ---- OAAS 账户委托（第二实例 + mock 平台） ------------------------------
+
+PROXY_PORT = 8913
+PROXY_BASE = f"http://127.0.0.1:{PROXY_PORT}"
+MOCK_OAAS_PORT = 8914
+PROXY_USER = {"username": "oaas_user", "password": "goodpass"}
+
+
+class _MockOAASHandler(BaseHTTPRequestHandler):
+    """模拟 shiot-platform 的 /__api/auth_login_apikey：校验唯一测试账号。"""
+
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
+        ok = (
+            body.get("username") == PROXY_USER["username"]
+            and body.get("password") == PROXY_USER["password"]
+        )
+        payload = json.dumps(
+            {"success": ok, **({"user": {"username": PROXY_USER["username"], "role": "user"}, "token": "x"} if ok else {"error": "用户名或密码错误"})}
+        ).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+    def log_message(self, *args):
+        pass
+
+
+def start_proxy_mode_server():
+    """meeting-service 委托模式实例：账密校验交给 mock OAAS。"""
+    data_dir = Path(tempfile.mkdtemp(prefix="mtd_e2e_proxy_"))
+    env = dict(
+        os.environ,
+        MTD_AUTH_PROXY_URL=f"http://127.0.0.1:{MOCK_OAAS_PORT}/__api/auth_login_apikey",
+        MTD_WORKER_KEY=WORKER_KEY,
+    )
+    proc = subprocess.Popen(
+        [
+            sys.executable, str(ROOT / "run_server.py"),
+            "--host", "127.0.0.1", "--port", str(PROXY_PORT),
+            "--data-dir", str(data_dir), "--worker-key", WORKER_KEY,
+        ],
+        cwd=str(ROOT), env=env,
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    for _ in range(40):
+        try:
+            if requests.get(f"{PROXY_BASE}/api/health", timeout=2).status_code == 200:
+                return proc, data_dir
+        except requests.RequestException:
+            pass
+        time.sleep(0.5)
+    proc.terminate()
+    raise RuntimeError("proxy-mode server failed to start")
+
+
 def make_wav(seconds: float = 3.0) -> bytes:
     sr = 16000
     t = np.linspace(0, seconds, int(sr * seconds), endpoint=False)
@@ -160,6 +218,43 @@ def main():
         stop_server()
         mock_llm.shutdown()
         shutil.rmtree(DATA_DIR, ignore_errors=True)
+    # -- OAAS 账户委托模式（独立实例 + mock 平台）------------------------
+    print("[oaas auth delegation]")
+    proxy_dir = None
+    oaas = HTTPServer(("127.0.0.1", MOCK_OAAS_PORT), _MockOAASHandler)
+    threading.Thread(target=oaas.serve_forever, daemon=True, name="mock-oaas").start()
+    try:
+        SERVER_PROXY, proxy_dir = start_proxy_mode_server()
+
+        def pcheck(name, cond, detail=""):
+            global PASSED
+            if not cond:
+                print(f"FAIL: {name} {detail}")
+                sys.exit(1)
+            PASSED += 1
+            print(f"  ok: {name}")
+
+        r = requests.get(f"{PROXY_BASE}/api/health").json()
+        pcheck("health flags registration closed", r.get("registration_open") is False, r)
+        r = requests.post(f"{PROXY_BASE}/api/auth/register", json={"username": "newuser", "password": "secret123"})
+        pcheck("register rejected in delegated mode", r.status_code == 403, r.text[:120])
+        r = requests.post(f"{PROXY_BASE}/api/auth/login", json={"username": PROXY_USER["username"], "password": "wrong"})
+        pcheck("platform rejects bad password", r.status_code == 401 and "用户名或密码错误" in r.json()["detail"], r.text[:120])
+        r = requests.post(f"{PROXY_BASE}/api/auth/login", json=PROXY_USER)
+        pcheck("platform account logs in", r.status_code == 200 and r.json().get("token"), r.text[:120])
+        tok1 = r.json()["token"]
+        r = requests.get(f"{PROXY_BASE}/api/tasks", headers={"Authorization": f"Bearer {tok1}"})
+        pcheck("delegated token works on api", r.status_code == 200)
+        r = requests.post(f"{PROXY_BASE}/api/auth/login", json=PROXY_USER)
+        pcheck("token stable across logins", r.json().get("token") == tok1)
+    finally:
+        if proxy_dir:
+            shutil.rmtree(proxy_dir, ignore_errors=True)
+        try:
+            SERVER_PROXY.terminate()
+        except Exception:
+            pass
+        oaas.shutdown()
     print(f"\nALL {PASSED} CHECKS PASSED")
 
 

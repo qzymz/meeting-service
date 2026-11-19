@@ -13,7 +13,7 @@ description: 上传会议录音并获取转写、说话人分离、AI 纪要与�
 
 ```bash
 MTDS_URL    # 服务器地址，如 https://www.oaas.tech/meeting 或 http://127.0.0.1:8000
-MTDS_TOKEN  # 用户 Bearer token（网页端注册/登录获得，等同于账号权限）
+MTDS_TOKEN  # 用户 Bearer token（网页端登录获得，等同账号权限。OAAS 部署上直接用 OAAS 平台账号登录，注册入口已关闭）
 ```
 
 两者缺一时**先问用户**，不要猜测。所有 curl 都带 `-H "Authorization: Bearer $MTDS_TOKEN"`。

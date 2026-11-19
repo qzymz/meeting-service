@@ -48,7 +48,7 @@ pending --claim--> processing --result--> refining --refine()--> ready
 
 - **模块底部 `app = create_app()`**：import 时即读环境变量建库，测试/部署靠子进程 env 传配置（PM2 经 `deploy/ecosystem.config.js` 读 `deploy/env/meeting.env`）。
 - worker key 逻辑：`MTD_WORKER_KEY` 为空时自动生成并持久化到 `<data_dir>/.worker_key`，重启不变。
-- 两套鉴权完全独立：用户端 `Authorization: Bearer <token>`（token 存 users 表，登录不改 token）；模型端 `X-Worker-Key` 单 key（泄露 = 可下载所有用户录音）。
+- 鉴权：用户端 `Authorization: Bearer <token>`（token 存 users 表，登录不改 token；**OAAS 委托模式**下账密由 `MTD_AUTH_PROXY_URL` 指向的平台登录端点校验，本地 users 表退化为无密码身份记录、注册关闭、`/api/health` 暴露 `registration_open`）；模型端 `X-Worker-Key` 单 key（泄露 = 可下载所有用户录音）。
 - 上传是流式写盘 + 边写边查大小上限（`MTD_MAX_UPLOAD_MB`），超限即删；音频落盘路径为 `data/audio/{task_id}{ext}`——用 task_id 而非原始文件名，天然无路径穿越；扩展名白名单在 `server/storage.py::ALLOWED_AUDIO_EXTS`。
 - **refine 同步跑在 `submit_result` 请求内**（`server/refine.py`）：说话人统计纯本地；LLM 纪要走 OpenAI 兼容接口（`MTD_LLM_*` 三项 env 全填才启用），失败只记 `llm_error` 不影响转写。注意 LLM timeout 120s > worker 侧 result POST timeout 60s，慢 LLM 会让 worker 误报失败——改超时时两边一起改。
 - 越权防护：所有 `/api/tasks*` 端点都比对 `row["user_id"] != user["id"]` → 403。

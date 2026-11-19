@@ -142,7 +142,8 @@ worker 端参数（`python -m worker.main --help` 查看全部）：`--chunk-sec
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET | `/api/health` | 连通性检查 |
-| POST | `/api/auth/register` / `/api/auth/login` | `{username, password}` → `{token}` |
+| POST | `/api/auth/login` | `{username, password}` → `{token}`（OAAS 委托模式下账密由平台校验） |
+| POST | `/api/auth/register` | 独立模式注册；委托模式（`MTD_AUTH_PROXY_URL` 已设）返回 403 |
 | POST | `/api/tasks?filename=x.wav&duration=6.0` | 音频二进制体 → `{task_id}` |
 | GET | `/api/tasks` / `/api/tasks/{id}` | 任务列表 / 详情（ready 时含 transcript+summary+speakers） |
 | GET | `/api/tasks/{id}/audio` | 下载原始音频 |
