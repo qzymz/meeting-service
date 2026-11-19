@@ -831,6 +831,29 @@ $("btnJSON").onclick = () => {
 };
 
 // ------------------------------------------------------------------- init
+// token 引导桥：地址栏 #token=xxx&u=名字 → 校验 → 写入 localStorage → 立即抹掉地址
+// （hash 不进服务器日志，replaceState 后也不留浏览器历史；供技能/智能体"跳网页录音"免登录用）
+(async function bootstrapToken() {
+  const params = new URLSearchParams(location.hash.slice(1));
+  const t = params.get("token");
+  if (!t) return;
+  history.replaceState(null, "", location.pathname + location.search);  // 先抹地址再校验
+  try {
+    const r = await fetch(API + "/api/tasks", {headers: {"Authorization": "Bearer " + t}});
+    if (!r.ok) return;  // 无效凭证：留在登录页，localStorage 里的旧 token 照常生效
+    localStorage.setItem("mtd_token", t);
+    const u = params.get("u");
+    if (u) localStorage.setItem("mtd_username", u);
+    if (!document.getElementById("appView").classList.contains("hidden")) {
+      location.reload();  // 已在旧账号会话里 → 重载切换到新账号
+      return;
+    }
+    token = t;
+    if (u) username = u;
+    enterMain();
+  } catch (e) { return; }
+})();
+
 if (token) enterMain();
 </script>
 </body>

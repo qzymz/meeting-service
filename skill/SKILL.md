@@ -1,6 +1,6 @@
 ---
 name: meeting-service
-description: 上传会议录音并获取转写、说话人分离、AI 纪要与会议问答。触发词：会议录音、转写、会议纪要、meeting、transcribe、上传音频。通过 REST API 或 MCP 操作 meeting-service 服务器。
+description: 上传会议录音并获取转写、说话人分离、AI 纪要与会议问答；支持让 AI 直接用本机麦克风录制会议。触发词：会议录音、转写、会议纪要、meeting、transcribe、上传音频、帮我录。通过 REST API 或 MCP 操作 meeting-service 服务器。
 ---
 
 # meeting-service 智能体操作手册
@@ -20,10 +20,49 @@ MTDS_TOKEN  # 用户 Bearer token（网页端注册/登录获得，等同于账�
 
 ## 核心工作流
 
+### 0. AI 帮用户录音（可选，用户说"帮我录/开始录"时，两条路径先选一条）
+
+**怎么选**：会议在这台电脑附近（现场会/这台机器在线参会）→ 路径 B；
+用户要在别处录（手机/另一台电脑），或想要浏览器录音界面 → 路径 A。
+
+**路径 A：跳转网页端录音（免登录桥）**
+
+```bash
+URL="$MTDS_URL/#token=$MTDS_TOKEN&u=<用户名>"
+# Windows:  start "$URL"        macOS:  open "$URL"        Linux:  xdg-open "$URL"
+```
+
+网页端加载时自动校验 hash 里的 token → 写入 localStorage → 立即抹掉地址栏（hash 不进服务器日志）。
+用户在网页上录音（长录音安全：>10 分钟自动直传），AI 这边每 15~30 秒轮询 `GET /api/tasks`，
+新任务出现后自动接管后续流程。注意：URL 里带 token，只在用户自己设备上打开，不要贴进群聊/工单。
+
+**路径 B：AI 用本机麦克风直接录（ffmpeg）**
+
+```bash
+# ① 找麦克风（Windows / macOS / Linux 各一条）
+ffmpeg -hide_banner -list_devices true -f dshow -i dummy          # Windows：看 "audio" 行的设备名
+ffmpeg -hide_banner -f avfoundation -list_devices true -i dummy   # macOS
+pactl list sources | grep -E "name:|description:"                 # Linux (PulseAudio)
+
+# ② 后台开始录（mp3 为杀进程安全格式；-t 为硬上限，防忘停）
+ffmpeg -hide_banner -loglevel error -f dshow \
+  -i audio="<设备名>" -c:a libmp3lame -b:a 96k -t 7200 \
+  "会议_$(date +%Y%m%d_%H%M).mp3"        # 后台运行（run_in_background）
+
+# ③ 用户说"录完了/停"：停掉后台任务（TaskStop 该任务；或按 PID kill）
+#    不要录 wav——被杀的 WAV 头部损坏；mp3 帧自包含，随时可停可直接转写
+
+# ④ 直接进入下面第 1 步上传（curl 直传 mp3，无浏览器转码环节）
+```
+
+注意：线上会议想录对方声音需要系统开启"立体声混音"（Stereo Mix）或虚拟声卡，设备列表里没有就只能录到本机麦克风拾取的现场声；开录前告知用户麦克风已启用。
+
 ### 1. 上传音频/视频
 
 ```bash
-curl -sS -X POST "$MTDS_URL/api/tasks?filename=$(basename FILE)&duration=SEC" \
+# 文件名含中文/空格必须先 URL 编码，否则 curl 把原始 UTF-8 塞进请求行会被 400 拒绝
+FNAME=$(python -c "import urllib.parse,sys;print(urllib.parse.quote(sys.argv[1]))" "会议录音.mp3")
+curl -sS -X POST "$MTDS_URL/api/tasks?filename=$FNAME&duration=SEC" \
   -H "Authorization: Bearer $MTDS_TOKEN" --data-binary @FILE
 # → {"task_id": N, "status": "pending", ...}
 ```
