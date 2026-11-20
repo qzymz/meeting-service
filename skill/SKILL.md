@@ -144,14 +144,17 @@ curl -sS -X POST "$MTDS_URL/api/tasks/N/refine" -H "Authorization: Bearer $MTDS_
 # 异步：状态 ready→refining→ready，之后重新取结果
 ```
 
-## MCP 接入（可选，更顺手）
+## MCP 接入（可选，更顺手；token 与缓存同源）
 
-服务器内置 MCP 端点（与 REST 同一 token、同一数据范围）：
+服务器内置 MCP 端点（与 REST 同一 token、同一数据范围）。注册时**从凭据缓存取 token**（缓存是唯一权威，MCP 配置只是它的衍生品）：
 
 ```bash
+TOKEN=$(python -c "import json;print(json.load(open('$HOME/.meeting-service/auth.json'))['accounts']['<用户名>']['token'])")
 claude mcp add --transport http meeting "$MTDS_URL/mcp" \
-  --header "Authorization: Bearer $MTDS_TOKEN"
+  --header "Authorization: Bearer $TOKEN"
 ```
+
+**token 失效时（MCP 工具调用报 401）**：重新 login 更新缓存 → 重跑上面命令覆盖注册（`claude mcp add` 同名即覆盖），一步完成全端续期。
 
 工具：`list_tasks` / `get_task` / `get_transcript`（分页）/ `search_transcript` / `ask_meeting` / `rename_speakers` / `rerun_refine`。
 典型链路：`list_tasks` → `get_task` → 需要原文时 `get_transcript`/`search_transcript` → `ask_meeting`。
