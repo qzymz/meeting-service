@@ -145,7 +145,7 @@ worker 端参数（`python -m worker.main --help` 查看全部）：`--chunk-sec
 | POST | `/api/auth/login` | `{username, password}` → `{token}`（OAAS 委托模式下账密由平台校验） |
 | POST | `/api/auth/register` | 独立模式注册；委托模式（`MTD_AUTH_PROXY_URL` 已设）返回 403 |
 | POST | `/api/tasks?filename=x.wav&duration=6.0` | 音频二进制体 → `{task_id}` |
-| GET | `/api/tasks` / `/api/tasks/{id}` | 任务列表 / 详情（ready 时含 transcript+summary+speakers） |
+| GET | `/api/tasks?search=关键词` / `/api/tasks/{id}` | 任务列表（search 命中文件名 / AI 纪要内容 / 说话人名字）/ 详情（ready 时含 transcript+summary+speakers） |
 | GET | `/api/tasks/{id}/audio` | 下载原始音频 |
 | PATCH | `/api/tasks/{id}/speakers` | `{names: {"S01": "张帆"}}` 说话人改名（合并语义，空值清除） |
 | POST | `/api/tasks/{id}/refine` | 重跑 LLM 纪要（改名后带真名；llm_error 重试）。异步：refining→ready |

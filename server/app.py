@@ -226,8 +226,11 @@ def create_app() -> FastAPI:
         return {"task_id": task_id, "status": PENDING, "size_bytes": size}
 
     @app.get("/api/tasks")
-    def list_my_tasks(user: dict = Depends(current_user)):
-        return {"tasks": [task_to_json(dict(r), include_result=False) for r in db.list_tasks(user["id"])]}
+    def list_my_tasks(
+        search: str | None = Query(None, description="按关键词过滤：匹配文件名 / AI 纪要内容 / 说话人名字"),
+        user: dict = Depends(current_user),
+    ):
+        return {"tasks": [task_to_json(dict(r), include_result=False) for r in db.list_tasks(user["id"], search=search)]}
 
     @app.delete("/api/tasks/{task_id}")
     def delete_my_task(task_id: int, user: dict = Depends(current_user)):

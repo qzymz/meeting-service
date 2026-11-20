@@ -557,6 +557,22 @@ def run_tests():
     r = requests.get(f"{BASE}/mcp", headers=AUTH)
     check("mcp get 405 (no sse)", r.status_code == 405)
 
+    # -- search: 纪要关键词 / 说话人 / 文件名 ----------------------------
+    print("[search]")
+    r = requests.get(f"{BASE}/api/tasks", params={"search": "MOCK_MINUTES_OK"}, headers=AUTH).json()
+    check("minutes keyword hits summarized tasks", [t["id"] for t in r["tasks"]] == [task5],
+          str([t["id"] for t in r["tasks"]]))   # task1/task2 已被 bulk delete，仅 task5 带纪要
+    r = requests.get(f"{BASE}/api/tasks", params={"search": "李雷"}, headers=AUTH).json()
+    check("transcript-only word does not match", r["tasks"] == [])   # 李雷只在转写原文，不在纪要/说话人——验证搜索边界
+    r = requests.get(f"{BASE}/api/tasks", params={"search": "张帆"}, headers=AUTH).json()
+    check("speaker name hits named task only", [t["id"] for t in r["tasks"]] == [task5], str([t["id"] for t in r["tasks"]]))
+    r = requests.get(f"{BASE}/api/tasks", params={"search": "qa.wav"}, headers=AUTH).json()
+    check("filename search still works", [t["id"] for t in r["tasks"]] == [task5])
+    r = requests.get(f"{BASE}/api/tasks", params={"search": "根本没有这个词xyzzy"}, headers=AUTH).json()
+    check("no match returns empty", r["tasks"] == [])
+    body = tool("list_tasks", {"search": "张帆"})
+    check("mcp list_tasks search", any(t["id"] == task5 for t in body["tasks"]) and len(body["tasks"]) == 1)
+
 
 if __name__ == "__main__":
     main()

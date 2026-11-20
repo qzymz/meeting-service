@@ -328,7 +328,7 @@
   <aside class="sidebar">
     <div class="search-wrap">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="m16 16 4.5 4.5"/></svg>
-      <input type="text" id="searchBox" placeholder="搜索会议名称或编号" aria-label="搜索任务">
+      <input type="text" id="searchBox" placeholder="搜索：名称 / 纪要关键词 / 说话人" aria-label="搜索任务">
     </div>
     <div class="list-label"><span>全部会议</span><span id="taskCount"></span></div>
     <div id="taskList"></div>
@@ -694,17 +694,24 @@ window.addEventListener("beforeunload", (e) => {
 });
 
 // ----------------------------------------------------------------- tasks
-$("searchBox").oninput = () => renderTaskList();
+// 搜索走服务端：关键词除文件名外还命中 AI 纪要内容与说话人名字（db.list_tasks）。
+// 输入防抖 300ms；4 秒轮询自动带上当前关键词。
+let _searchTimer = null;
+$("searchBox").oninput = () => {
+  clearTimeout(_searchTimer);
+  _searchTimer = setTimeout(refreshList, 300);
+};
 
 async function refreshList() {
-  try { tasks = (await api("/api/tasks")).tasks; } catch { return; }
+  const q = ($("searchBox").value || "").trim();
+  try { tasks = (await api("/api/tasks" + (q ? "?search=" + encodeURIComponent(q) : ""))).tasks; } catch { return; }
   renderTaskList();
   if (currentTaskId) showTask(currentTaskId, true);
 }
 
 function renderTaskList() {
-  const q = ($("searchBox").value || "").trim().toLowerCase();
-  const shown = q ? tasks.filter(t => t.filename.toLowerCase().includes(q) || String(t.id).includes(q)) : tasks;
+  const q = ($("searchBox").value || "").trim();
+  const shown = tasks;   // 过滤已在服务端完成
   $("taskCount").textContent = tasks.length ? `${tasks.length} 条` : "";
   const box = $("taskList");
   if (!shown.length) { box.innerHTML = `<span style="color:var(--text-3);font-size:13px">${q ? "无匹配任务" : "暂无任务"}</span>`; return; }

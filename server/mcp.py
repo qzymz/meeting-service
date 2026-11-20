@@ -62,8 +62,9 @@ def _fmt_ts(sec: float) -> str:
 def build_tools(db) -> list[Tool]:
     def list_tasks(user_id: int, args: dict) -> str:
         status = args.get("status")
+        search = args.get("search")
         limit = min(int(args.get("limit", 20)), 100)
-        rows = db.list_tasks(user_id, limit=100000)
+        rows = db.list_tasks(user_id, limit=100000, search=search)
         items = []
         for r in rows:
             if status and r["status"] != status:
@@ -227,6 +228,7 @@ def build_tools(db) -> list[Tool]:
                 "type": "object",
                 "properties": {
                     "status": {"type": "string", "enum": ["pending", "processing", "refining", "ready", "failed"]},
+                    "search": {"type": "string", "description": "关键词过滤：匹配文件名 / AI 纪要内容 / 说话人名字"},
                     "limit": {"type": "integer", "default": 20, "maximum": 100},
                 },
             },

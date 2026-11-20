@@ -143,13 +143,24 @@ class Database:
                 f"SELECT {TASK_COLUMNS} FROM tasks WHERE id = ?", (task_id,)
             ).fetchone()
 
-    def list_tasks(self, user_id: int, limit: int = 50) -> list[sqlite3.Row]:
+    def list_tasks(self, user_id: int, limit: int = 50, search: str | None = None) -> list[sqlite3.Row]:
+        """List a user's tasks. ``search`` matches keyword across the original
+        filename, the LLM minutes text (inside summary_json) and speaker names."""
         with self._lock:
-            rows = self._conn.execute(
-                f"SELECT {TASK_COLUMNS} FROM tasks WHERE user_id = ?"
-                " ORDER BY id DESC LIMIT ?",
-                (user_id, limit),
-            ).fetchall()
+            if search:
+                like = f"%{search}%"
+                rows = self._conn.execute(
+                    f"SELECT {TASK_COLUMNS} FROM tasks WHERE user_id = ?"
+                    " AND (original_filename LIKE ? OR summary_json LIKE ? OR speaker_names LIKE ?)"
+                    " ORDER BY id DESC LIMIT ?",
+                    (user_id, like, like, like, limit),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    f"SELECT {TASK_COLUMNS} FROM tasks WHERE user_id = ?"
+                    " ORDER BY id DESC LIMIT ?",
+                    (user_id, limit),
+                ).fetchall()
         return list(rows)
 
     def claim_task(self, worker_id: str, lease_seconds: int) -> sqlite3.Row | None:
