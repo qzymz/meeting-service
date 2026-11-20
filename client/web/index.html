@@ -427,9 +427,9 @@ const $ = (id) => document.getElementById(id);
 
 // ------------------------------------------------------------------ theme
 (function initTheme() {
+  // 企业风浅色为确定默认（与组件一致）；仅用户手动切换（◐）后记住其选择
   const saved = localStorage.getItem("mtd_theme");
-  const prefer = matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
-  document.documentElement.dataset.theme = saved || prefer;
+  document.documentElement.dataset.theme = saved === "dark" ? "dark" : "light";
 })();
 $("btnTheme").onclick = () => {
   const cur = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
