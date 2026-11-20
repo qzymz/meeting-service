@@ -7,16 +7,35 @@ description: 上传会议录音并获取转写、说话人分离、AI 纪要与�
 
 三端会议转写系统：录音上传到服务器 → GPU worker 认领转写（说话人分离 S01/S02…）→ LLM 生成纪要。本 skill 让你（智能体）替用户完成全流程：上传、查状态、取结果、问答、给说话人改名。
 
-## 配置（必读）
+## 配置（一次落盘，之后免密）
 
-需要两个环境变量（问用户要，或让用户设置）：
+凭据缓存：`~/.meeting-service/auth.json`（权限 0600，等同一个账号的完整权限，严禁提交/外传）：
 
-```bash
-MTDS_URL    # 服务器地址，如 https://www.oaas.tech/meeting 或 http://127.0.0.1:8000
-MTDS_TOKEN  # 用户 Bearer token（网页端登录获得，等同账号权限。OAAS 部署上直接用 OAAS 平台账号登录，注册入口已关闭）
+```json
+{
+  "default": "shiot302",
+  "accounts": {
+    "shiot302": {"server": "https://www.oaas.tech/meeting", "token": "<长效token>"}
+  }
+}
 ```
 
-两者缺一时**先问用户**，不要猜测。所有 curl 都带 `-H "Authorization: Bearer $MTDS_TOKEN"`。
+**取用顺序（用户说"转写这个"时按此执行，正常情况零密码）**：
+
+1. 读缓存 → 按**用户提到的用户名**匹配（没提就用 `default`）
+2. 命中 → `GET /api/tasks` 验活：200 = 直接干活（免密达成）
+3. 未命中该用户 / 401 失效 → 问一次该用户的 OAAS 账密 → login 换 token → 写回缓存（含新用户条目）
+4. `MTDS_URL`/`MTDS_TOKEN` 环境变量优先于缓存（适合 CI/脚本场景）
+
+**换 token（仅首次或失效时需要）**：
+
+```bash
+curl -sS -X POST "$MTDS_URL/api/auth/login" -H "Content-Type: application/json" \
+  -d '{"username": "<OAAS账号>", "password": "<OAAS密码>"}'
+# → {"username": "...", "token": "<长效token>"}    401"用户名或密码错误"=平台拒绝（账密在 OAAS 管理台维护）
+```
+
+平台进程不可达时登录报"账号平台（OAAS）暂时不可达"——已缓存的 token 不受影响，可继续干活。
 
 ## 核心工作流
 
@@ -139,7 +158,8 @@ claude mcp add --transport http meeting "$MTDS_URL/mcp" \
 - 超长音频自动按静音边界分块转写；worker 未装 resemblyzer 时跨块说话人不合并（S03/S04 可能与 S01 是同一人）
 - 单块转写有 token 上限，约 24 分钟以上音频中间可能缺几分钟（分段列表时间戳不连续可辨识）
 - LLM 纪要失败不影响转写（`summary.llm_error` 记原因），可 POST refine 重试
-- 所有操作仅限 token 所属用户的任务，403 = 越权或 token 失效（让用户重新登录网页端拿新 token）
+- 所有操作仅限 token 所属用户的任务，403 = 越权或 token 失效（用 OAAS 账密重新登录换新 token）
+- 登录 401"用户名或密码错误"来自 OAAS 平台：账号密码在平台管理台维护；平台进程不可达时登录报"账号平台（OAAS）暂时不可达"
 
 ## 任务失败处理
 
