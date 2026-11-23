@@ -668,7 +668,9 @@ $("btnRec").onclick = async () => {
       const blob = new Blob(recChunks, {type: mediaRecorder.mimeType});
       const elapsed = (Date.now() - recStartTime) / 1000;
       const ext = blob.type.includes("webm") ? "webm" : "m4a";
-      handleMedia(blob, `录音_${new Date().toISOString().replace(/[:T]/g, "-").slice(0, 19)}.${ext}`, elapsed);
+      // 文件名用本地时间（toISOString 是 UTC，上午 10 点录的会显示 02）
+      const now = new Date(), p = n => String(n).padStart(2, "0");
+      handleMedia(blob, `录音_${now.getFullYear()}-${p(now.getMonth() + 1)}-${p(now.getDate())}-${p(now.getHours())}-${p(now.getMinutes())}-${p(now.getSeconds())}.${ext}`, elapsed);
     };
     mediaRecorder.start(1000);
     recStartTime = Date.now();
