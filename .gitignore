@@ -5,3 +5,4 @@ data/
 worker_tmp/
 deploy/env/
 *.log
+.demo-data/

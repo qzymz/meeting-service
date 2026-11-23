@@ -108,8 +108,9 @@ python test_e2e.py          # 端到端（假worker，无需GPU）
 python test_split.py        # 切片/说话人对齐单元测试（仅需 numpy）
 ```
 
-启动真实服务器子进程 + 假 worker，覆盖 24 项检查：注册登录、上传鉴权、原子认领、
-音频下载一致性、结果入库、说话人统计、越权访问拒绝、租约超时回收、失败上报。
+启动真实服务器子进程 + 假 worker，覆盖 84 项检查：注册登录、OAAS 账号委托、上传鉴权、
+原子认领、音频下载一致性、结果入库、说话人统计与改名、会议问答、内容搜索、MCP 协议、
+越权访问拒绝、租约超时回收、失败上报。
 
 ## 配置项（环境变量）
 
@@ -125,6 +126,7 @@ python test_split.py        # 切片/说话人对齐单元测试（仅需 numpy�
 | `MTD_LLM_MODEL` | 空 | 模型名，如 `deepseek-chat` / `glm-4.7` / `qwen-plus` |
 | `MTD_LLM_MAX_CHARS` | `24000` | 送入 LLM 的转写文本上限（超长取头尾，中段省略） |
 | `MTD_LLM_MAX_TOKENS` | `131072` | LLM 单次输出 token 上限。思考型模型（如 GLM-5.3）先消耗推理 token 再写正文，上限过低会导致正文为空并记 `llm_error` |
+| `MTD_AUTH_PROXY_URL` | 空 | 账号委托端点（如 OAAS `https://www.oaas.tech/__api/auth_login_apikey`）。空 = 自有账号体系（开放注册）；填了 = 账密交平台校验、注册关闭（`/api/health` 的 `registration_open` 随之为 `false`），登录后发本服务自己的长期 token |
 
 LLM 三项全填才生成 AI 纪要；精炼在服务端**后台异步**执行（worker 上报即返回，
 任务状态短暂停留在「整理纪要中」），LLM 失败不影响转写结果返回。已完成的旧任务

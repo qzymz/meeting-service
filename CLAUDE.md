@@ -18,7 +18,7 @@ pip install -r requirements.txt        # fastapi + uvicorn + requests + numpy + 
 python run_server.py --host 0.0.0.0 --port 8000 [--data-dir data] [--worker-key <key>]
 
 # 端到端测试（唯一测试入口，非 pytest；真实服务器子进程 + 假 worker，无需 GPU）
-python test_e2e.py                     # 端口 8912，数据目录用临时目录，含说话人改名/问答/MCP 共 72 项 check
+python test_e2e.py                     # 端口 8912，数据目录用临时目录，含说话人改名/问答/搜索/OAAS 委托/MCP 共 84 项 check
 
 # 模型端 worker（GPU 机器，需先在同一 venv 安装 MOSS-Transcribe-Diarize）
 python -m worker.main --server http://<host>:8000 --worker-key <key> [--once]

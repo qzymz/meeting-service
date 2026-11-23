@@ -21,6 +21,7 @@ VENV_DIR="$REPO_ROOT/.venv"
 APP_NAME="meeting-server"
 
 say()  { printf '\033[1;36m[deploy]\033[0m %s\n' "$*"; }
+warn() { printf '\033[1;33m[deploy][WARN]\033[0m %s\n' "$*"; }
 fail() { printf '\033[1;31m[deploy][FAIL]\033[0m %s\n' "$*" >&2; exit 1; }
 
 # ---------------------------------------------------------------- checks
@@ -109,6 +110,19 @@ for line in open(sys.argv[1], encoding="utf-8"):
 PYEOF
 )"
   mkdir -p "$DATA_DIR"
+  warn_env_drift
+}
+
+# env/meeting.env 只在首次部署时由模板生成，后续版本新增的变量不会自动补进老部署。
+# 对比模板里出现过的变量名，缺哪个就提示（2026-11 生产曾因缺 MTD_AUTH_PROXY_URL
+# 悄悄退化为本地账号模式，平台账号登录 401）。
+warn_env_drift() {
+  local key
+  while IFS= read -r key; do
+    [[ -n "$key" ]] || continue
+    grep -q "^${key}=" "$ENV_FILE" || \
+      warn "env/meeting.env 缺少 $key（说明见 meeting.env.example）；需要就补上，再 ./deploy.sh restart"
+  done < <(grep -oE '^MTD_[A-Z0-9_]+' "$DEPLOY_DIR/meeting.env.example" | sort -u)
 }
 
 # ---------------------------------------------------------------- actions
