@@ -170,14 +170,16 @@ worker 端参数（`python -m worker.main --help` 查看全部）：`--chunk-sec
 7 个工具：`list_tasks` / `get_task` / `get_transcript`（分页）/ `search_transcript` / `ask_meeting` / `rename_speakers` / `rerun_refine`。
 
 ```bash
-claude mcp add --transport http meeting https://<部署地址>/mcp --header "Authorization: Bearer <token>"
+# token 从本地凭据缓存取（skill 的"配置"一节），Windows 用 expanduser 而非 $HOME
+TOKEN=$(python -c "import json,os;print(json.load(open(os.path.expanduser('~/.meeting-service/auth.json')))['accounts']['<用户名>']['token'])")
+claude mcp add --transport http meeting https://<部署地址>/mcp --header "Authorization: Bearer $TOKEN"
 ```
 
 完整文档见 `D:\trae\组件\会议转写组件\docs\MCP接入文档.md`（或仓库内等价副本）。
 
 ### 智能体 Skill
 
-`skill/SKILL.md` 是给 Claude 等智能体用的操作手册（上传→轮询→取纪要→问答→改名全流程 curl 工作流 + MCP 配置）。安装：
+`skill/SKILL.md` 是给 Claude 等智能体用的操作手册（凭据缓存免密 → 上传 → 轮询 → 搜索找会 → 取纪要 → 问答 → 改名 → MCP 注册全流程 curl 工作流，含 401 诊断与 Windows 注意事项）。安装：
 
 ```bash
 cp -r skill/ ~/.claude/skills/meeting-service/

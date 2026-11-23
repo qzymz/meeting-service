@@ -39,6 +39,9 @@ curl -sS -X POST "$MTDS_URL/api/auth/login" -H "Content-Type: application/json" 
 ```
 
 平台进程不可达时登录报"账号平台（OAAS）暂时不可达"——已缓存的 token 不受影响，可继续干活。
+**401 诊断**：响应`"用户名或密码错误"`= 平台真的拒绝了（账密错）；响应 `"Invalid credentials"` 且用户确信平台账密无误
+→ 服务端**没开委托模式**（退化成了 meeting 自有账号库），`GET /api/health` 看 `registration_open:true` 即可确认——这是服务端配置问题
+（缺 `MTD_AUTH_PROXY_URL`），不是密码错，报告用户找管理员，不要反复试密码。
 
 ## 核心工作流
 
@@ -95,6 +98,17 @@ curl -sS -X POST "$MTDS_URL/api/tasks?filename=$FNAME&duration=SEC" \
 - 文件名带扩展名（白名单：wav/mp3/m4a/aac/ogg/opus/flac/webm/mp4/mkv/mov）
 - duration 可选（秒）；不知道就不传
 - 上限默认 500MB
+- 响应键是 `task_id`（不是 `id`）；**curl 失败重试前先查一下列表**——网络层报错时请求可能已成功，盲目重试会产生重复任务
+
+### 1.5 找会议（搜索）
+
+```bash
+curl -sS "$MTDS_URL/api/tasks?search=$(python -c "import urllib.parse,sys;print(urllib.parse.quote(sys.argv[1]))" "预算")" \
+  -H "Authorization: Bearer $MTDS_TOKEN"
+```
+
+`search` 命中**文件名 + AI 纪要正文 + 说话人名字**（LIKE，不分词）；不搜转写原文——原文关键词定位用 MCP 的 `search_transcript`。
+用户说"上次讨论预算的那次会议"→ 先用纪要里的词搜，拿到 task_id 再走问答。
 
 ### 2. 轮询状态
 
@@ -116,7 +130,7 @@ curl -sS "$MTDS_URL/api/tasks/N" -H "Authorization: Bearer $MTDS_TOKEN"
 #   speakers                {S01: {name, segments, speech_sec, share}}
 ```
 
-纪要推荐另存为 markdown 文件交付（如 `会议纪要-<日期>.md`），在开头附说话人统计表。转写导出 SRT/JSON 可在网页端点按钮。
+纪要推荐另存为 markdown 文件交付（如 `会议纪要-<日期>.md`），在开头附说话人统计表。转写导出 SRT/JSON 可在网页端或嵌入组件里点按钮（SRT 带改名后的说话人）。
 
 ### 4. 会议问答（带时间戳引用）
 
@@ -149,15 +163,25 @@ curl -sS -X POST "$MTDS_URL/api/tasks/N/refine" -H "Authorization: Bearer $MTDS_
 服务器内置 MCP 端点（与 REST 同一 token、同一数据范围）。注册时**从凭据缓存取 token**（缓存是唯一权威，MCP 配置只是它的衍生品）：
 
 ```bash
-TOKEN=$(python -c "import json;print(json.load(open('$HOME/.meeting-service/auth.json'))['accounts']['<用户名>']['token'])")
+# 用 os.path.expanduser 而不是 $HOME：Windows 上 Git Bash 的 $HOME 是 /c/Users/… 形式，原生 Python 打不开
+TOKEN=$(python -c "import json,os;print(json.load(open(os.path.expanduser('~/.meeting-service/auth.json')))['accounts']['<用户名>']['token'])")
 claude mcp add --transport http meeting "$MTDS_URL/mcp" \
   --header "Authorization: Bearer $TOKEN"
+claude mcp list        # 应显示 meeting … ✔ Connected
 ```
 
 **token 失效时（MCP 工具调用报 401）**：重新 login 更新缓存 → 重跑上面命令覆盖注册（`claude mcp add` 同名即覆盖），一步完成全端续期。
+**账号选择同样遵守取用顺序**：用户没提用户名就先确认，不要默认拿第一个账号注册。
 
-工具：`list_tasks` / `get_task` / `get_transcript`（分页）/ `search_transcript` / `ask_meeting` / `rename_speakers` / `rerun_refine`。
-典型链路：`list_tasks` → `get_task` → 需要原文时 `get_transcript`/`search_transcript` → `ask_meeting`。
+工具：`list_tasks(status?, search?, limit?)` / `get_task` / `get_transcript`（分页）/ `search_transcript` / `ask_meeting` / `rename_speakers` / `rerun_refine`。
+`list_tasks` 的 `search` 与 REST 同义（文件名/纪要/说话人名），**MCP 面不传音频**——上传走 REST 第 1 步。
+典型链路：`list_tasks(search="预算")` → `get_task` → 需要原文时 `get_transcript`/`search_transcript` → `ask_meeting`。
+
+## Windows 注意
+
+- 控制台是 GBK：Python 直接 `print` 中文会乱码或抛 `UnicodeEncodeError`，用 `python -X utf8 -c "…"`，或把结果写 UTF-8 文件再 `cat`
+- 给 Python 传路径用 `C:\Users\…` 或 `os.path.expanduser('~')`，不要传 Git Bash 的 `/c/Users/…`
+- 中文文件名走 URL 必须先 `urllib.parse.quote`（第 1 步已有），原始 UTF-8 进请求行会被服务器 400 拒绝
 
 ## 已知行为
 
@@ -169,5 +193,5 @@ claude mcp add --transport http meeting "$MTDS_URL/mcp" \
 
 ## 任务失败处理
 
-- `failed` + error 含 "download"/"timeout"：网络抖动，让用户在网页端重排队（或你调用 worker requeue 流程，需要 worker key，一般没有——直接报告用户）
-- 长期 `pending`：GPU worker 掉线，报告用户
+- `failed` + error 含 "download"/"timeout"：网络抖动。重新排队是 worker-key 端点（`POST /worker/tasks/{id}/requeue`），智能体一般没有 key，网页端也没有重排队按钮——**最省事是重新上传**；audio 文件本地没留就告诉用户重传
+- 长期 `pending`：指向的后端没有在线 GPU worker（本机/演示后端常见），报告用户而不是死等；生产 `https://www.oaas.tech/meeting` 挂着 Mac Studio worker，正常 1 分钟内进入 processing
