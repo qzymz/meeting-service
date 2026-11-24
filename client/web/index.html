@@ -1045,9 +1045,12 @@ fetch(API + "/api/health").then(r => r.json()).then(h => {
 // rec=1：进入主界面后自动开始录音（麦克风权限首访会弹窗，用户允许一次后免打扰）
 (async function bootstrapToken() {
   const params = new URLSearchParams(location.hash.slice(1));
-  window._wantRec = params.get("rec") === "1";   // 同步读取：两种进入主界面的路径都要能看到
+  // rec 意图：来自链接，或来自"切账号重载"前暂存的一次性标记（重载会丢 hash）
+  window._wantRec = params.get("rec") === "1" || sessionStorage.getItem("mtd_want_rec") === "1";
+  sessionStorage.removeItem("mtd_want_rec");
   const t = params.get("token");
   if (!t) return;
+  const prev = localStorage.getItem("mtd_token");   // 进入前已存的 token：判断是否真的要切账号
   history.replaceState(null, "", location.pathname + location.search);  // 先抹地址再校验
   try {
     const r = await fetch(API + "/api/tasks", {headers: {"Authorization": "Bearer " + t}});
@@ -1056,7 +1059,10 @@ fetch(API + "/api/health").then(r => r.json()).then(h => {
     const u = params.get("u");
     if (u) localStorage.setItem("mtd_username", u);
     if (!document.getElementById("appView").classList.contains("hidden")) {
-      location.reload();  // 已在旧账号会话里 → 重载切换到新账号
+      // 同步路径已用已存 token 进了主界面
+      if (prev === t) return;   // 同一账号：无需重载——enterMain 已排程的自动录音不能被打断
+      if (window._wantRec) sessionStorage.setItem("mtd_want_rec", "1");   // 真要切账号：重载后继续完成自动录音
+      location.reload();
       return;
     }
     token = t;
