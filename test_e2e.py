@@ -594,6 +594,8 @@ def run_tests():
     print("[admin]")
     r = requests.get(f"{BASE}/admin")
     check("admin page served", r.status_code == 200 and "管理控制台" in r.text)
+    # 子路径部署（/meeting/）下页面不能写根绝对路径的请求，否则打到宿主站点而不是本服务
+    check("admin page has no root-absolute fetch", 'fetch("/' not in r.text and "fetch(API + " in r.text)
     r = requests.get(f"{BASE}/api/admin/overview")
     check("admin api requires auth", r.status_code == 401)
     r = requests.get(f"{BASE}/api/admin/overview", headers=AUTH)
