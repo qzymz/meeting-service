@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import threading
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
@@ -13,12 +14,21 @@ from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel
 
 from . import auth
-from .db import Database, PENDING, PROCESSING, REFINING, utcnow
+from .db import Database, FAILED, PENDING, PROCESSING, READY, REFINING, utcnow
 from .mcp import register_mcp
-from .refine import answer_question, refine, speaker_stats
+from .refine import answer_question, llm_configured, refine, speaker_stats
 from .storage import ALLOWED_AUDIO_EXTS, Storage
 
 CLIENT_INDEX = Path(__file__).resolve().parent.parent / "client" / "web" / "index.html"
+ADMIN_INDEX = Path(__file__).resolve().parent.parent / "client" / "admin.html"
+
+# Admin sessions must be refreshed by a fresh login at most this often (the OAAS
+# platform's own tokens live 24h, so a demotion there expires here within a day).
+ADMIN_SESSION_HOURS = 24
+# A worker counts as online if it polled within this window. Busy workers do not
+# poll (single-threaded loop) and only heartbeat every lease/3, so holding a live
+# lease on a processing task also counts as online — see _workers_view().
+WORKER_ONLINE_SEC = 60
 
 
 class Settings:
@@ -31,6 +41,10 @@ class Settings:
         # OAAS 账户委托：设为平台登录端点（如 http://127.0.0.1:3003/__api/auth_login_apikey）
         # 后，账密一律由平台校验（PostgreSQL users + bcrypt），本服务不再接受注册。
         self.auth_proxy_url = os.environ.get("MTD_AUTH_PROXY_URL", "").strip()
+        # 独立账号模式下的管理员名单（逗号分隔用户名）；委托模式下角色以平台为准，此项忽略。
+        self.admin_users = {
+            u.strip() for u in os.environ.get("MTD_ADMIN_USERS", "").split(",") if u.strip()
+        }
 
 
 class RegisterBody(BaseModel):
@@ -91,7 +105,24 @@ def create_app() -> FastAPI:
         row = db.get_user_by_token(header[7:].strip())
         if row is None:
             raise HTTPException(401, "Invalid token")
-        return {"id": row["id"], "username": row["username"]}
+        return {"id": row["id"], "username": row["username"], "is_admin": _is_admin(row)}
+
+    def require_admin(user: dict = Depends(current_user)) -> dict:
+        if not user["is_admin"]:
+            raise HTTPException(403, "需要管理员权限（管理员会话过期时请重新登录）")
+        return user
+
+    def _is_admin(row) -> bool:
+        """Admin = platform/local role is admin AND the login that proved it is
+        younger than ADMIN_SESSION_HOURS."""
+        if (row["role"] or "") != "admin" or not row["admin_until"]:
+            return False
+        return row["admin_until"] > utcnow()
+
+    def _admin_until(role: str) -> str | None:
+        if role != "admin":
+            return None
+        return (datetime.now(timezone.utc) + timedelta(hours=ADMIN_SESSION_HOURS)).isoformat()
 
     def require_worker(x_worker_key: str = Header(default="")) -> None:
         if not settings.worker_key or x_worker_key != settings.worker_key:
@@ -103,9 +134,10 @@ def create_app() -> FastAPI:
             raise HTTPException(404, "Task not found")
         return dict(row)
 
-    def _platform_login(username: str, password: str) -> tuple[bool, str, str]:
+    def _platform_login(username: str, password: str) -> tuple[bool, str, str, str]:
         """Delegate the credential check to the OAAS platform. Passwords are
-        never stored here — they live only for the lifetime of this call."""
+        never stored here — they live only for the lifetime of this call.
+        Returns (ok, canonical_username, error, role)."""
         import requests
 
         try:
@@ -116,12 +148,13 @@ def create_app() -> FastAPI:
             )
             data = resp.json()
         except (requests.RequestException, ValueError):
-            return False, "", "账号平台（OAAS）暂时不可达，请稍后再试"
+            return False, "", "账号平台（OAAS）暂时不可达，请稍后再试", ""
         if resp.status_code == 200 and data.get("success"):
-            name = str((data.get("user") or {}).get("username") or username).strip()
+            user = data.get("user") or {}
+            name = str(user.get("username") or username).strip()
             if name:
-                return True, name, ""
-        return False, "", str(data.get("error") or "用户名或密码错误")
+                return True, name, "", str(user.get("role") or "user")
+        return False, "", str(data.get("error") or "用户名或密码错误"), ""
 
     def task_to_json(row: dict, include_result: bool = True) -> dict:
         payload = {
@@ -155,6 +188,11 @@ def create_app() -> FastAPI:
     def index():
         return FileResponse(CLIENT_INDEX)
 
+    @app.get("/admin")
+    def admin_page():
+        # 管理控制台（单文件）；接口在 /api/admin/*，全部要求管理员会话
+        return FileResponse(ADMIN_INDEX)
+
     @app.get("/api/health")
     def health():
         return {
@@ -175,26 +213,34 @@ def create_app() -> FastAPI:
         if db.get_user_by_username(body.username) is not None:
             raise HTTPException(409, "Username already exists")
         token = auth.new_token()
-        db.create_user(body.username, auth.hash_password(body.password), token)
-        return {"username": body.username, "token": token}
+        uid = db.create_user(body.username, auth.hash_password(body.password), token)
+        role = "admin" if body.username in settings.admin_users else "user"
+        db.set_login_role(uid, role, _admin_until(role))
+        return {"username": body.username, "token": token, "is_admin": role == "admin"}
 
     @app.post("/api/auth/login")
     def login(body: RegisterBody):
         if settings.auth_proxy_url:
             # OAAS 委托模式：账密交平台校验；本地只按 username 维护身份记录（无密码），
             # token 首次登录即固定 —— 已配好的 MCP/组件代理不因重新登录而失效。
-            ok, name, err = _platform_login(body.username, body.password)
+            ok, name, err, role = _platform_login(body.username, body.password)
             if not ok:
                 raise HTTPException(401, err)
             row = db.get_user_by_username(name)
             if row is None:
                 db.create_user(name, "", auth.new_token())
                 row = db.get_user_by_username(name)
-            return {"username": row["username"], "token": row["token"]}
-        row = db.get_user_by_username(body.username)
-        if row is None or not auth.verify_password(body.password, row["password_hash"]):
-            raise HTTPException(401, "Invalid credentials")
-        return {"username": row["username"], "token": row["token"]}
+        else:
+            row = db.get_user_by_username(body.username)
+            if row is None or not auth.verify_password(body.password, row["password_hash"]):
+                raise HTTPException(401, "Invalid credentials")
+            role = "admin" if row["username"] in settings.admin_users else "user"
+        if row["disabled"]:
+            raise HTTPException(403, "账号已被管理员禁用")
+        # 每次登录刷新角色与管理员会话有效期（平台上降级 → 下次登录即生效，
+        # 且管理员权限最迟 24h 后自然过期，需要重新登录验证身份）
+        db.set_login_role(row["id"], role, _admin_until(role))
+        return {"username": row["username"], "token": row["token"], "is_admin": role == "admin"}
 
     # ----------------------------------------------------------- client API
 
@@ -336,6 +382,9 @@ def create_app() -> FastAPI:
 
     @app.post("/worker/claim")
     def claim_task(worker_id: str = Query("worker-1"), _: None = Depends(require_worker)):
+        # Every poll registers the worker, even when the queue is empty — this is
+        # what the admin console reads to tell "idle" from "offline".
+        db.touch_worker(worker_id)
         row = db.claim_task(worker_id, settings.lease_seconds)
         if row is None:
             return JSONResponse({"task": None})
@@ -364,6 +413,7 @@ def create_app() -> FastAPI:
     def heartbeat(task_id: int, worker_id: str = Query("worker-1"), _: None = Depends(require_worker)):
         if not db.renew_lease(task_id, worker_id, settings.lease_seconds):
             raise HTTPException(409, "Task not claimable by this worker")
+        db.touch_worker(worker_id)
         return {"ok": True}
 
     @app.post("/worker/tasks/{task_id}/result")
@@ -373,6 +423,7 @@ def create_app() -> FastAPI:
             raise HTTPException(409, f"Task in status '{row['status']}', expected '{PROCESSING}'")
         if not db.store_result(task_id, body.text, body.segments, body.duration_sec, body.worker_meta):
             raise HTTPException(409, "Failed to store result")
+        db.finish_worker(row["claimed_by"] or "", True, body.worker_meta)
 
         # LLM refinement runs in the background so the worker's HTTP call
         # returns immediately — slow LLMs must not look like failed uploads.
@@ -389,8 +440,10 @@ def create_app() -> FastAPI:
 
     @app.post("/worker/tasks/{task_id}/failure")
     def submit_failure(task_id: int, body: FailureBody, _: None = Depends(require_worker)):
+        row = task_or_404(task_id)
         if not db.mark_failed(task_id, body.error):
             raise HTTPException(409, "Task already finished")
+        db.finish_worker(row["claimed_by"] or "", False, None)
         return {"status": "failed"}
 
     @app.post("/worker/tasks/{task_id}/requeue")
@@ -399,6 +452,106 @@ def create_app() -> FastAPI:
         if not db.requeue(task_id):
             row = task_or_404(task_id)
             raise HTTPException(409, f"Task in status '{row['status']}', only failed tasks can be requeued")
+        return {"status": PENDING}
+
+    # ----------------------------------------------------------- admin API
+    def _workers_view() -> list[dict]:
+        """Server-side worker liveness. Workers poll every ~10s when idle but go
+        silent while transcribing (heartbeats only every lease/3), so a worker is
+        online if it polled recently OR still holds a live lease on a task."""
+        now_iso = utcnow()
+        now = datetime.now(timezone.utc)
+        busy: dict[str, list[dict]] = {}
+        for r in db.list_all_tasks(status=PROCESSING, limit=1000):
+            if (r["lease_until"] or "") > now_iso and r["claimed_by"]:
+                busy.setdefault(r["claimed_by"], []).append(
+                    {"id": r["id"], "filename": r["original_filename"], "owner": r["owner"], "lease_until": r["lease_until"]}
+                )
+        out = []
+        for w in db.list_workers():
+            seen = (now - datetime.fromisoformat(w["last_seen"])).total_seconds()
+            tasks = busy.get(w["worker_id"], [])
+            status = "busy" if tasks else ("idle" if seen <= WORKER_ONLINE_SEC else "offline")
+            meta = json.loads(w["meta_json"]) if w["meta_json"] else {}
+            out.append(
+                {
+                    "worker_id": w["worker_id"],
+                    "status": status,
+                    "online": status != "offline",
+                    "current": tasks[0] if tasks else None,
+                    "last_seen_sec": round(seen),
+                    "first_seen": w["first_seen"],
+                    "device": meta.get("device"),
+                    "model": meta.get("model"),
+                    "tasks_done": w["tasks_done"],
+                    "tasks_failed": w["tasks_failed"],
+                }
+            )
+        return out
+
+    @app.get("/api/admin/overview")
+    def admin_overview(_: dict = Depends(require_admin)):
+        counts = db.count_by_status()
+        workers = _workers_view()
+        return {
+            "tasks_total": sum(counts.values()),
+            "by_status": {s: counts.get(s, 0) for s in (PENDING, PROCESSING, REFINING, READY, FAILED)},
+            "oldest_pending_sec": db.oldest_pending_age(),
+            "storage_bytes": db.storage_bytes(),
+            "llm_configured": llm_configured(),
+            "auth_mode": "oaas" if settings.auth_proxy_url else "local",
+            "lease_seconds": settings.lease_seconds,
+            "max_upload_mb": settings.max_upload_bytes // (1024 * 1024),
+            "users_total": len(db.list_users_admin()),
+            "workers_total": len(workers),
+            "workers_online": sum(1 for w in workers if w["online"]),
+            "workers": workers,
+        }
+
+    @app.get("/api/admin/users")
+    def admin_users(_: dict = Depends(require_admin)):
+        return {"users": [dict(r) for r in db.list_users_admin()]}
+
+    @app.post("/api/admin/users/{user_id}/{action}")
+    def admin_user_action(user_id: int, action: str, admin: dict = Depends(require_admin)):
+        if action not in ("disable", "enable"):
+            raise HTTPException(404, "unknown action")
+        if action == "disable" and user_id == admin["id"]:
+            raise HTTPException(400, "不能禁用自己")
+        if db.get_user(user_id) is None:
+            raise HTTPException(404, "User not found")
+        db.set_disabled(user_id, action == "disable")
+        return {"id": user_id, "disabled": action == "disable"}
+
+    @app.get("/api/admin/tasks")
+    def admin_tasks(
+        user_id: int | None = None,
+        status: str | None = None,
+        search: str | None = Query(None, description="文件名 / 纪要 / 说话人 / 用户名"),
+        _: dict = Depends(require_admin),
+    ):
+        rows = db.list_all_tasks(user_id=user_id, status=status or None, search=(search or "").strip() or None, limit=300)
+        return {"tasks": [{**task_to_json(dict(r), include_result=False), "owner": r["owner"]} for r in rows]}
+
+    @app.get("/api/admin/tasks/{task_id}")
+    def admin_task_detail(task_id: int, _: dict = Depends(require_admin)):
+        row = task_or_404(task_id)
+        owner = db.get_user(row["user_id"])
+        return {**task_to_json(row, include_result=True), "owner": owner["username"] if owner else "?"}
+
+    @app.delete("/api/admin/tasks/{task_id}")
+    def admin_delete_task(task_id: int, _: dict = Depends(require_admin)):
+        row = task_or_404(task_id)
+        db.delete_task_any(task_id)
+        storage.audio_path(row["id"], row["audio_ext"]).unlink(missing_ok=True)
+        return {"deleted": task_id}
+
+    @app.post("/api/admin/tasks/{task_id}/requeue")
+    def admin_requeue_task(task_id: int, _: dict = Depends(require_admin)):
+        """Failed task back to the queue (audio is kept); the worker-only twin
+        needs X-Worker-Key, which the console does not have."""
+        if not db.requeue(task_id):
+            raise HTTPException(409, f"Task in status '{task_or_404(task_id)['status']}', only failed tasks can be requeued")
         return {"status": PENDING}
 
     return app

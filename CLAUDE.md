@@ -18,7 +18,7 @@ pip install -r requirements.txt        # fastapi + uvicorn + requests + numpy + 
 python run_server.py --host 0.0.0.0 --port 8000 [--data-dir data] [--worker-key <key>]
 
 # 端到端测试（唯一测试入口，非 pytest；真实服务器子进程 + 假 worker，无需 GPU）
-python test_e2e.py                     # 端口 8912，数据目录用临时目录，含说话人改名/问答/搜索/OAAS 委托/MCP 共 84 项 check
+python test_e2e.py                     # 端口 8912，数据目录用临时目录，含说话人改名/问答/搜索/OAAS 委托/MCP/管理控制台 共 119 项 check
 
 # 模型端 worker（GPU 机器，需先在同一 venv 安装 MOSS-Transcribe-Diarize）
 python -m worker.main --server http://<host>:8000 --worker-key <key> [--once]
@@ -56,6 +56,7 @@ pending --claim--> processing --result--> refining --refine()--> ready
 - **说话人命名**（v1.1）：`tasks.speaker_names` 列存 `{"S01":"张帆"}` JSON（db.py `_migrate` 做轻量 ALTER 迁移）；`PATCH /api/tasks/{id}/speakers` 合并语义（空值清除，key 必须在 segments 中出现过）；`POST /api/tasks/{id}/refine` 重跑纪要（`mark_refining` 的状态守卫兼作重入锁），改名后由用户手动触发带真名重生成。
 - **会议问答**（v1.1）：`POST /api/tasks/{id}/ask` → `refine.answer_question()`——中文 2-gram 关键词选段（±1 邻居、12k 字符上限）+ LLM 答案带 [mm:ss] 引用；LLM 未配置/失败降级 `mode:"local"` 返回命中段落。
 - **MCP**（v1.1）：`server/mcp.py` 手写无状态 JSON-RPC（Streamable HTTP 子集，零新依赖）挂 `POST /mcp`；认证复用用户 Bearer token（数据范围=该用户）；7 工具见 `server/mcp.py::build_tools`。e2e 全链路在 test_e2e.py `[mcp]` 段。
+- **管理控制台**（v1.2，`client/admin.html` 挂 `/admin`，接口 `/api/admin/*`）：`require_admin` = `users.role=='admin'` **且** `users.admin_until` 未过期（登录时写入 now+24h，`app.py::ADMIN_SESSION_HOURS`——对齐 OAAS 平台 token 寿命，平台降级最迟一天后生效）。角色来源：委托模式解析平台响应 `user.role`；独立模式看 `MTD_ADMIN_USERS` 名单。`users.disabled=1` 让 `get_user_by_token` 查不到 → 所有面（REST/web/MCP/skill）同一个 choke-point 立即 401。**worker 注册表**（`workers` 表）零协议变更：`/worker/claim` 每次轮询、心跳、result/failure 都 `touch_worker`/`finish_worker`；在线判定 = 60s 内轮询过 **或** 持有未过期租约的 processing 任务（worker 单线程，处理期间不轮询、心跳间隔 lease/3）。
 - 智能体资产：`skill/SKILL.md`（curl 工作流手册，复制到 ~/.claude/skills/ 即用）；可嵌入 Vue3 组件在 `D:\trae\组件\会议转写组件\`（与本网页端同源设计，改动 UI 时两边同步）。
 
 ### worker/main.py（GPU 端）
@@ -68,8 +69,9 @@ pending --claim--> processing --result--> refining --refine()--> ready
 ### client/
 
 - `client/web/index.html`：单文件网页用户端，由服务器挂在 `/` 直接返回（无前端构建步骤）。短录音（≤10 分钟）浏览器转 16kHz WAV 再上传；长录音直传原始压缩文件（worker 端 PyAV 解码）——浏览器整段解码 1 小时音频峰值内存 >1GB 会崩页且录音全丢，这是 `CONVERT_MAX_SEC` 门槛存在的原因；上传失败有「保存录音到本地」救援按钮。转码/直传逻辑与 `D:\trae\组件\会议转写组件\qmtg-vue.js` 为同源副本，改一处需同步另一处。
+- `client/admin.html`：管理控制台单文件（登录卡 + 统计卡 + worker 表 + 用户表 + 全任务表 + 详情抽屉），复用 index.html 的 `mtd_token`/`mtd_theme` localStorage 键；登录走 `/api/auth/login`，响应 `is_admin` 为 false 直接拒绝。
 - `client/android/`：仅有 README，安卓端是规划。
 
 ## 环境变量（MTD_ 前缀）
 
-关键项：`MTD_DATA_DIR`（SQLite + 音频都在这）、`MTD_WORKER_KEY`、`MTD_LEASE_SECONDS`（默认 3600）、`MTD_MAX_UPLOAD_MB`（默认 500）、`MTD_HOST/PORT`、`MTD_LLM_BASE_URL / MTD_LLM_API_KEY / MTD_LLM_MODEL`。完整表见 README.md。
+关键项：`MTD_DATA_DIR`（SQLite + 音频都在这）、`MTD_WORKER_KEY`、`MTD_LEASE_SECONDS`（默认 3600）、`MTD_MAX_UPLOAD_MB`（默认 500）、`MTD_HOST/PORT`、`MTD_LLM_BASE_URL / MTD_LLM_API_KEY / MTD_LLM_MODEL`、`MTD_AUTH_PROXY_URL`（委托模式开关）、`MTD_ADMIN_USERS`（独立模式管理员名单）。完整表见 README.md。

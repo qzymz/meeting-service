@@ -17,6 +17,7 @@ import io
 import json
 import os
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -101,6 +102,7 @@ def start_server():
         MTD_LLM_BASE_URL=f"http://127.0.0.1:{MOCK_LLM_PORT}/v1",
         MTD_LLM_API_KEY="mock-key",
         MTD_LLM_MODEL="mock-model",
+        MTD_ADMIN_USERS="admin1",   # 独立账号模式的管理员名单
     )
     SERVER = subprocess.Popen(
         [
@@ -143,19 +145,20 @@ PROXY_PORT = 8913
 PROXY_BASE = f"http://127.0.0.1:{PROXY_PORT}"
 MOCK_OAAS_PORT = 8914
 PROXY_USER = {"username": "oaas_user", "password": "goodpass"}
+PROXY_ADMIN = {"username": "oaas_admin", "password": "goodpass"}
 
 
 class _MockOAASHandler(BaseHTTPRequestHandler):
-    """模拟 shiot-platform 的 /__api/auth_login_apikey：校验唯一测试账号。"""
+    """模拟 shiot-platform 的 /__api/auth_login_apikey：两个测试账号，一个 admin。"""
 
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
-        ok = (
-            body.get("username") == PROXY_USER["username"]
-            and body.get("password") == PROXY_USER["password"]
+        is_admin = body.get("username") == PROXY_ADMIN["username"]
+        ok = is_admin and body.get("password") == PROXY_ADMIN["password"] or (
+            body.get("username") == PROXY_USER["username"] and body.get("password") == PROXY_USER["password"]
         )
         payload = json.dumps(
-            {"success": ok, **({"user": {"username": PROXY_USER["username"], "role": "user"}, "token": "x"} if ok else {"error": "用户名或密码错误"})}
+            {"success": ok, **({"user": {"username": body.get("username"), "role": "admin" if is_admin else "user"}, "token": "x"} if ok else {"error": "用户名或密码错误"})}
         ).encode("utf-8")
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
@@ -247,6 +250,20 @@ def main():
         pcheck("delegated token works on api", r.status_code == 200)
         r = requests.post(f"{PROXY_BASE}/api/auth/login", json=PROXY_USER)
         pcheck("token stable across logins", r.json().get("token") == tok1)
+
+        # 管理员角色来自平台响应的 user.role（委托模式下 MTD_ADMIN_USERS 被忽略）
+        r = requests.get(f"{PROXY_BASE}/api/admin/overview", headers={"Authorization": f"Bearer {tok1}"})
+        pcheck("delegated non-admin denied", r.status_code == 403, r.text[:120])
+        r = requests.post(f"{PROXY_BASE}/api/auth/login", json=PROXY_ADMIN)
+        pcheck("platform admin login flags is_admin", r.status_code == 200 and r.json().get("is_admin") is True, r.text[:120])
+        atok = r.json()["token"]
+        padmin = {"Authorization": f"Bearer {atok}"}
+        r = requests.get(f"{PROXY_BASE}/api/admin/overview", headers=padmin)
+        pcheck("delegated admin overview", r.status_code == 200 and r.json()["auth_mode"] == "oaas", r.text[:120])
+        r = requests.get(f"{PROXY_BASE}/api/admin/users", headers=padmin)
+        pcheck("delegated admin sees platform roles",
+               {u["username"]: u["role"] for u in r.json()["users"]} == {"oaas_user": "user", "oaas_admin": "admin"},
+               r.text[:160])
     finally:
         if proxy_dir:
             shutil.rmtree(proxy_dir, ignore_errors=True)
@@ -572,6 +589,95 @@ def run_tests():
     check("no match returns empty", r["tasks"] == [])
     body = tool("list_tasks", {"search": "张帆"})
     check("mcp list_tasks search", any(t["id"] == task5 for t in body["tasks"]) and len(body["tasks"]) == 1)
+
+    # -- 管理控制台 -------------------------------------------------------
+    print("[admin]")
+    r = requests.get(f"{BASE}/admin")
+    check("admin page served", r.status_code == 200 and "管理控制台" in r.text)
+    r = requests.get(f"{BASE}/api/admin/overview")
+    check("admin api requires auth", r.status_code == 401)
+    r = requests.get(f"{BASE}/api/admin/overview", headers=AUTH)
+    check("non-admin denied", r.status_code == 403, r.text[:120])
+
+    r = requests.post(f"{BASE}/api/auth/register", json={"username": "admin1", "password": "secret123"})
+    check("MTD_ADMIN_USERS user registers as admin", r.status_code == 200 and r.json().get("is_admin") is True, r.text[:120])
+    ADMIN = {"Authorization": f"Bearer {r.json()['token']}"}
+    r = requests.get(f"{BASE}/api/admin/overview", headers=ADMIN)
+    check("admin overview ok", r.status_code == 200, r.text[:120])
+    ov = r.json()
+    check("overview shape", ov["auth_mode"] == "local" and ov["llm_configured"] is True and ov["by_status"]["ready"] >= 1, json.dumps(ov)[:200])
+    workers = {w["worker_id"]: w for w in ov["workers"]}
+    check("worker registry tracks polls", {"w3", "w4", "w5"} <= set(workers), str(sorted(workers)))
+    check("worker counters from result/failure", workers["w3"]["tasks_failed"] == 1 and workers["w5"]["tasks_done"] == 1,
+          json.dumps({k: workers[k] for k in ("w3", "w5")}))
+    check("recent poll reads as idle (no live lease)", all(w["status"] == "idle" and w["online"] for w in workers.values()),
+          str({k: v["status"] for k, v in workers.items()}))
+
+    # 忙碌判定：worker 处理期间不轮询，靠「持有有效租约」识别——认领后立刻查
+    r = requests.post(f"{BASE}/api/tasks", params={"filename": "busy.wav"}, data=make_wav(1), headers=AUTH)
+    busy_id = r.json()["task_id"]
+    claimed = None
+    for _ in range(8):
+        claimed = requests.post(f"{BASE}/worker/claim", params={"worker_id": "wbusy"}, headers=WKEY).json()["task"]
+        if claimed and claimed["id"] == busy_id:
+            break
+        time.sleep(0.1)
+    check("claimed busy task", claimed and claimed["id"] == busy_id, json.dumps(claimed))
+    w = {x["worker_id"]: x for x in requests.get(f"{BASE}/api/admin/overview", headers=ADMIN).json()["workers"]}["wbusy"]
+    check("busy worker shows current task", w["status"] == "busy" and w["current"] and w["current"]["id"] == busy_id
+          and w["current"]["owner"] == user and w["online"] is True, json.dumps(w))
+
+    r = requests.get(f"{BASE}/api/admin/tasks", headers=ADMIN).json()
+    check("admin sees other users' tasks", any(t["owner"] == user for t in r["tasks"]))
+    users = requests.get(f"{BASE}/api/admin/users", headers=ADMIN).json()["users"]
+    by_name = {u["username"]: u for u in users}
+    check("users list aggregates", by_name[user]["task_count"] >= 2 and by_name[user]["bytes"] > 0 and by_name[user]["role"] == "user", json.dumps(by_name[user]))
+    check("admin flagged in users list", by_name["admin1"]["role"] == "admin" and by_name["admin1"]["admin_until"])
+    r = requests.get(f"{BASE}/api/admin/tasks", params={"user_id": by_name[user]["id"], "status": "ready"}, headers=ADMIN).json()
+    check("admin task filter user+status", r["tasks"] and all(t["owner"] == user and t["status"] == "ready" for t in r["tasks"]))
+    r = requests.get(f"{BASE}/api/admin/tasks/{task5}", headers=ADMIN)
+    check("admin reads any task detail", r.status_code == 200 and r.json()["owner"] == user and r.json()["summary"]["summary_text"] == MOCK_SUMMARY)
+
+    requests.post(f"{BASE}/worker/tasks/{busy_id}/failure", headers=WKEY, json={"error": "boom"})
+    r = requests.post(f"{BASE}/api/admin/tasks/{busy_id}/requeue", headers=ADMIN)
+    check("admin requeues failed task", r.status_code == 200 and r.json()["status"] == "pending", r.text[:120])
+    r = requests.post(f"{BASE}/api/admin/tasks/{busy_id}/requeue", headers=ADMIN)
+    check("admin requeue non-failed rejected", r.status_code == 409)
+
+    uid = by_name[user]["id"]
+    r = requests.post(f"{BASE}/api/admin/users/{uid}/disable", headers=ADMIN)
+    check("admin disables user", r.status_code == 200 and r.json()["disabled"] is True)
+    r = requests.get(f"{BASE}/api/tasks", headers=AUTH)
+    check("disabled user token rejected", r.status_code == 401)
+    r = requests.post(f"{BASE}/api/auth/login", json={"username": user, "password": "secret123"})
+    check("disabled user cannot login", r.status_code == 403, r.text[:120])
+    r = mcp("ping", tok=token)
+    check("disabled user rejected on mcp too", r.status_code == 401)
+    r = requests.post(f"{BASE}/api/admin/users/{by_name['admin1']['id']}/disable", headers=ADMIN)
+    check("cannot disable self", r.status_code == 400)
+    r = requests.post(f"{BASE}/api/admin/users/{uid}/enable", headers=ADMIN)
+    check("admin re-enables user", r.status_code == 200)
+    r = requests.get(f"{BASE}/api/tasks", headers=AUTH)
+    check("re-enabled token works again", r.status_code == 200)
+
+    # 管理员会话有效期：把 admin_until 拨到过去，管理接口必须拒绝，重新登录后恢复
+    con = sqlite3.connect(DATA_DIR / "app.db")
+    con.execute("UPDATE users SET admin_until = '2000-01-01T00:00:00+00:00' WHERE username = 'admin1'")
+    con.commit()
+    con.close()
+    r = requests.get(f"{BASE}/api/admin/overview", headers=ADMIN)
+    check("expired admin session denied", r.status_code == 403, r.text[:120])
+    r = requests.post(f"{BASE}/api/auth/login", json={"username": "admin1", "password": "secret123"})
+    check("re-login refreshes admin session", r.status_code == 200 and r.json()["is_admin"] is True)
+    r = requests.get(f"{BASE}/api/admin/overview", headers=ADMIN)
+    check("admin session valid after re-login", r.status_code == 200)
+
+    r = requests.delete(f"{BASE}/api/admin/tasks/{busy_id}", headers=ADMIN)
+    check("admin deletes any task", r.status_code == 200 and r.json()["deleted"] == busy_id)
+    r = requests.get(f"{BASE}/api/tasks/{busy_id}", headers=AUTH)
+    check("admin-deleted task gone for owner", r.status_code == 404)
+    r = requests.post(f"{BASE}/api/admin/users/{uid}/disable", headers=AUTH)
+    check("non-admin cannot disable", r.status_code == 403)
 
 
 if __name__ == "__main__":

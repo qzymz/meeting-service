@@ -46,6 +46,15 @@ CREATE TABLE IF NOT EXISTS tasks (
 
 CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status, created_at);
 CREATE INDEX IF NOT EXISTS idx_tasks_user ON tasks(user_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS workers (
+    worker_id TEXT PRIMARY KEY,
+    first_seen TEXT NOT NULL,
+    last_seen TEXT NOT NULL,
+    meta_json TEXT,
+    tasks_done INTEGER NOT NULL DEFAULT 0,
+    tasks_failed INTEGER NOT NULL DEFAULT 0
+);
 """
 
 # Statuses visible to clients and workers.
@@ -87,6 +96,14 @@ class Database:
         cols = {r[1] for r in self._conn.execute("PRAGMA table_info(tasks)")}
         if "speaker_names" not in cols:
             self._conn.execute("ALTER TABLE tasks ADD COLUMN speaker_names TEXT")
+        # 管理界面（v1.2）：角色 + 管理员会话有效期 + 管理员禁用开关
+        ucols = {r[1] for r in self._conn.execute("PRAGMA table_info(users)")}
+        if "role" not in ucols:
+            self._conn.execute("ALTER TABLE users ADD COLUMN role TEXT")
+        if "admin_until" not in ucols:
+            self._conn.execute("ALTER TABLE users ADD COLUMN admin_until TEXT")
+        if "disabled" not in ucols:
+            self._conn.execute("ALTER TABLE users ADD COLUMN disabled INTEGER NOT NULL DEFAULT 0")
 
     def close(self) -> None:
         with self._lock:
@@ -110,11 +127,14 @@ class Database:
         return row
 
     def get_user_by_token(self, token: str) -> sqlite3.Row | None:
+        """Resolve a bearer token. Disabled users are invisible here, which is the
+        single choke-point every surface (REST / web / MCP / skill) goes through —
+        so a disable takes effect on the very next request, everywhere."""
         if not token:
             return None
         with self._lock:
             row = self._conn.execute(
-                "SELECT * FROM users WHERE token = ?", (token,)
+                "SELECT * FROM users WHERE token = ? AND disabled = 0", (token,)
             ).fetchone()
         return row
 
@@ -299,6 +319,120 @@ class Database:
                 (FAILED, error[:2000], utcnow(), task_id, *from_statuses),
             )
             return cur.rowcount > 0
+
+    # ------------------------------------------------- admin / workers (v1.2)
+    def set_login_role(self, user_id: int, role: str, admin_until: str | None) -> None:
+        """Record the role seen at login. ``admin_until`` bounds how long admin
+        endpoints accept this user without a fresh login (platform tokens live
+        24h; a demotion on the platform therefore expires here within a day)."""
+        with self._lock, self._conn:
+            self._conn.execute(
+                "UPDATE users SET role = ?, admin_until = ? WHERE id = ?",
+                (role, admin_until, user_id),
+            )
+
+    def get_user(self, user_id: int) -> sqlite3.Row | None:
+        with self._lock:
+            return self._conn.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+
+    def set_disabled(self, user_id: int, disabled: bool) -> None:
+        with self._lock, self._conn:
+            self._conn.execute(
+                "UPDATE users SET disabled = ? WHERE id = ?", (1 if disabled else 0, user_id)
+            )
+
+    def list_users_admin(self) -> list[sqlite3.Row]:
+        with self._lock:
+            return self._conn.execute(
+                "SELECT u.id, u.username, u.role, u.admin_until, u.disabled, u.created_at,"
+                " COUNT(t.id) AS task_count, COALESCE(SUM(t.size_bytes), 0) AS bytes,"
+                " MAX(t.created_at) AS last_active"
+                " FROM users u LEFT JOIN tasks t ON t.user_id = u.id"
+                " GROUP BY u.id ORDER BY u.id"
+            ).fetchall()
+
+    def list_all_tasks(
+        self,
+        user_id: int | None = None,
+        status: str | None = None,
+        search: str | None = None,
+        limit: int = 200,
+    ) -> list[sqlite3.Row]:
+        """Cross-user task list for the admin console (owner name attached)."""
+        clauses, params = [], []
+        if user_id is not None:
+            clauses.append("t.user_id = ?")
+            params.append(user_id)
+        if status:
+            clauses.append("t.status = ?")
+            params.append(status)
+        if search:
+            like = f"%{search}%"
+            clauses.append("(t.original_filename LIKE ? OR t.summary_json LIKE ? OR t.speaker_names LIKE ? OR u.username LIKE ?)")
+            params += [like] * 4
+        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+        cols = ", ".join(f"t.{c}" for c in TASK_COLUMNS.split(", "))   # 全部限定：users 表也有 created_at
+        with self._lock:
+            return self._conn.execute(
+                f"SELECT {cols}, u.username AS owner FROM tasks t JOIN users u ON u.id = t.user_id"
+                f"{where} ORDER BY t.id DESC LIMIT ?",
+                (*params, limit),
+            ).fetchall()
+
+    def count_by_status(self) -> dict[str, int]:
+        with self._lock:
+            rows = self._conn.execute("SELECT status, COUNT(*) AS n FROM tasks GROUP BY status").fetchall()
+        return {r["status"]: r["n"] for r in rows}
+
+    def oldest_pending_age(self) -> float | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT created_at FROM tasks WHERE status = ? ORDER BY created_at LIMIT 1", (PENDING,)
+            ).fetchone()
+        if row is None:
+            return None
+        created = datetime.fromisoformat(row["created_at"])
+        return (datetime.now(timezone.utc) - created).total_seconds()
+
+    def storage_bytes(self) -> int:
+        with self._lock:
+            row = self._conn.execute("SELECT COALESCE(SUM(size_bytes), 0) AS n FROM tasks").fetchone()
+        return int(row["n"])
+
+    def delete_task_any(self, task_id: int) -> bool:
+        with self._lock, self._conn:
+            cur = self._conn.execute("DELETE FROM tasks WHERE id = ?", (task_id,))
+            return cur.rowcount > 0
+
+    def touch_worker(self, worker_id: str) -> None:
+        """Register a poll/heartbeat from a worker (no-op cost: one upsert)."""
+        if not worker_id:
+            return
+        now = utcnow()
+        with self._lock, self._conn:
+            self._conn.execute(
+                "INSERT INTO workers (worker_id, first_seen, last_seen) VALUES (?, ?, ?)"
+                " ON CONFLICT(worker_id) DO UPDATE SET last_seen = excluded.last_seen",
+                (worker_id, now, now),
+            )
+
+    def finish_worker(self, worker_id: str, ok: bool, meta: dict | None) -> None:
+        if not worker_id:
+            return
+        now = utcnow()
+        col = "tasks_done" if ok else "tasks_failed"
+        with self._lock, self._conn:
+            self._conn.execute(
+                "INSERT INTO workers (worker_id, first_seen, last_seen, meta_json) VALUES (?, ?, ?, ?)"
+                " ON CONFLICT(worker_id) DO UPDATE SET last_seen = excluded.last_seen,"
+                f" {col} = {col} + 1,"
+                " meta_json = COALESCE(excluded.meta_json, workers.meta_json)",
+                (worker_id, now, now, json_dumps(meta) if meta else None),
+            )
+
+    def list_workers(self) -> list[sqlite3.Row]:
+        with self._lock:
+            return self._conn.execute("SELECT * FROM workers ORDER BY worker_id").fetchall()
 
 
 def json_dumps(obj) -> str:

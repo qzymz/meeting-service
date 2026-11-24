@@ -305,6 +305,7 @@
     <input type="file" id="fileInput" accept="audio/*,video/*" hidden>
   </label>
   <button id="btnTheme" class="icon-btn hidden" title="切换深浅色" aria-label="切换深浅色"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="M12 3.5v17a8.5 8.5 0 0 0 0-17Z" fill="currentColor"/></svg></button>
+  <a id="btnAdmin" class="btn ghost hidden" href="admin" title="管理控制台">管理</a>
   <span id="whoami" class="whoami hidden"></span>
   <button id="btnLogout" class="btn text hidden">退出</button>
 </header>
@@ -455,6 +456,8 @@ async function doAuth(isRegister) {
       {method: "POST", body: JSON.stringify({username: u, password: p})});
     token = r.token; username = r.username;
     localStorage.setItem("mtd_token", token); localStorage.setItem("mtd_username", username);
+    // 管理员标记只用于显示「管理」入口；真正的鉴权在服务端 /api/admin/*（24h 会话）
+    localStorage.setItem("mtd_is_admin", r.is_admin ? "1" : "");
     enterMain();
   } catch (e) { alert("失败: " + e.message); }
 }
@@ -464,6 +467,7 @@ function enterMain() {
   $("authView").classList.add("hidden");
   $("appView").classList.remove("hidden");
   ["btnRec","fileLabel","btnTheme","btnLogout"].forEach(id => $(id).classList.remove("hidden"));
+  $("btnAdmin").classList.toggle("hidden", localStorage.getItem("mtd_is_admin") !== "1");
   $("whoami").innerHTML = `<span class="avatar">${escapeHtml(username.slice(0, 1))}</span>${escapeHtml(username)}`;
   $("whoami").classList.remove("hidden");
   refreshList();
@@ -484,7 +488,7 @@ $("btnLogin").onclick = () => doAuth(false);
 $("btnRegister").onclick = () => doAuth(true);
 $("btnLogout").onclick = () => {
   token = ""; username = "";
-  localStorage.removeItem("mtd_token"); localStorage.removeItem("mtd_username");
+  localStorage.removeItem("mtd_token"); localStorage.removeItem("mtd_username"); localStorage.removeItem("mtd_is_admin");
   location.reload();
 };
 

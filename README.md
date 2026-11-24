@@ -28,14 +28,16 @@
 ```
 ├── run_server.py        # 公网服务器入口
 ├── server/              # FastAPI 应用：API + 状态机 + 精炼
-│   ├── app.py           #   路由（/api 用户端、/worker 模型端）
-│   ├── db.py            #   SQLite 任务状态机（原子认领、租约）
+│   ├── app.py           #   路由（/api 用户端、/api/admin 管理端、/worker 模型端）
+│   ├── db.py            #   SQLite 任务状态机（原子认领、租约）+ worker 注册表
 │   ├── auth.py          #   用户 PBKDF2 密码 + worker key
 │   ├── storage.py       #   音频文件落盘
-│   └── refine.py        #   说话人统计 + 可选 LLM 纪要
+│   ├── mcp.py           #   原生 MCP 端点（POST /mcp）
+│   └── refine.py        #   说话人统计 + 可选 LLM 纪要 + 会议问答
 ├── worker/main.py       # 模型端：轮询→下载→GPU转写→心跳→上传
 ├── client/
 │   ├── web/index.html   # 用户端形式1：网页（服务器挂载在 /）
+│   ├── admin.html       # 管理控制台（挂载在 /admin，仅管理员）
 │   └── android/         # 用户端形式2：安卓App（规划，见其 README）
 ├── deploy/              # 公网服务器一键部署（PM2 托管）
 │   ├── deploy.sh        #   一键：install/update/status/logs/restart/stop
@@ -99,6 +101,25 @@ worker 并行消费。
 
 浏览器打开 `http://<服务器地址>:8000/` → 注册 → 录音或选择音频/视频文件 →
 等待「已完成」→ 查看说话人分段 / 说话人统计 / AI纪要 → 导出 SRT / JSON。
+管理员登录后顶栏多一个「管理」入口。
+
+### 4. 管理控制台（`/admin`，仅管理员）
+
+**谁能进**：OAAS 委托模式下角色以平台 `user.role == "admin"` 为准；独立账号模式看 `MTD_ADMIN_USERS`
+名单。管理员权限自**每次登录起 24 小时有效**（与平台 token 同寿），过期后重新登录即可——平台上把某人
+降级，最迟一天后这里也失去权限。
+
+**能做什么**：
+
+| 区块 | 内容 |
+|---|---|
+| 统计卡 | 任务总数 / 各状态计数 / 最老排队时长 / worker 在线数 / 存储占用 / 用户数 / LLM 是否配置 |
+| 转写 Worker | 每台 worker 的 **在线·空闲·忙碌·离线** 状态、设备与模型、正在处理的任务、累计完成/失败数。worker 处理任务期间不轮询，所以「持有有效租约」也算在线 |
+| 用户 | 任务数 / 占用存储 / 最近活跃 / 管理员会话是否有效；**禁用开关**——禁用后该用户 token 在网页端、REST、MCP、skill 立即 401（关闭了"撤销 token 要手改数据库"的口子），不能禁用自己 |
+| 全部会议 | 按 用户 / 状态 / 关键词 筛选所有用户的任务；点行看纪要与转写；failed 任务可**重新排队**；可删除任意任务 |
+
+管理接口在 `/api/admin/*`，与用户 token 同一套鉴权，非管理员或会话过期一律 403。worker 注册表零协议
+变更：worker 每次轮询 `/worker/claim`、心跳、上报结果时服务端顺手 upsert 一行。
 
 ## 端到端测试
 
@@ -108,8 +129,9 @@ python test_e2e.py          # 端到端（假worker，无需GPU）
 python test_split.py        # 切片/说话人对齐单元测试（仅需 numpy）
 ```
 
-启动真实服务器子进程 + 假 worker，覆盖 84 项检查：注册登录、OAAS 账号委托、上传鉴权、
+启动真实服务器子进程 + 假 worker，覆盖 119 项检查：注册登录、OAAS 账号委托、上传鉴权、
 原子认领、音频下载一致性、结果入库、说话人统计与改名、会议问答、内容搜索、MCP 协议、
+管理控制台（角色判定、worker 注册表与忙碌推导、跨用户读写、禁用即全端 401、管理员会话过期）、
 越权访问拒绝、租约超时回收、失败上报。
 
 ## 配置项（环境变量）
@@ -127,6 +149,7 @@ python test_split.py        # 切片/说话人对齐单元测试（仅需 numpy�
 | `MTD_LLM_MAX_CHARS` | `24000` | 送入 LLM 的转写文本上限（超长取头尾，中段省略） |
 | `MTD_LLM_MAX_TOKENS` | `131072` | LLM 单次输出 token 上限。思考型模型（如 GLM-5.3）先消耗推理 token 再写正文，上限过低会导致正文为空并记 `llm_error` |
 | `MTD_AUTH_PROXY_URL` | 空 | 账号委托端点（如 OAAS `https://www.oaas.tech/__api/auth_login_apikey`）。空 = 自有账号体系（开放注册）；填了 = 账密交平台校验、注册关闭（`/api/health` 的 `registration_open` 随之为 `false`），登录后发本服务自己的长期 token |
+| `MTD_ADMIN_USERS` | 空 | **独立账号模式**下的管理员名单（逗号分隔用户名）。委托模式忽略此项——角色以平台 `user.role` 为准。管理员权限自登录起 24h 有效 |
 
 LLM 三项全填才生成 AI 纪要；精炼在服务端**后台异步**执行（worker 上报即返回，
 任务状态短暂停留在「整理纪要中」），LLM 失败不影响转写结果返回。已完成的旧任务
@@ -144,7 +167,7 @@ worker 端参数（`python -m worker.main --help` 查看全部）：`--chunk-sec
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET | `/api/health` | 连通性检查 |
-| POST | `/api/auth/login` | `{username, password}` → `{token}`（OAAS 委托模式下账密由平台校验） |
+| POST | `/api/auth/login` | `{username, password}` → `{token, is_admin}`（OAAS 委托模式下账密由平台校验；被禁用账号 403） |
 | POST | `/api/auth/register` | 独立模式注册；委托模式（`MTD_AUTH_PROXY_URL` 已设）返回 403 |
 | POST | `/api/tasks?filename=x.wav&duration=6.0` | 音频二进制体 → `{task_id}` |
 | GET | `/api/tasks?search=关键词` / `/api/tasks/{id}` | 任务列表（search 命中文件名 / AI 纪要内容 / 说话人名字）/ 详情（ready 时含 transcript+summary+speakers） |
@@ -163,6 +186,17 @@ worker 端参数（`python -m worker.main --help` 查看全部）：`--chunk-sec
 | POST | `/worker/tasks/{id}/heartbeat` | 续租 |
 | POST | `/worker/tasks/{id}/result` | `{text, segments, duration_sec, worker_meta}` |
 | POST | `/worker/tasks/{id}/failure` | `{error}` |
+
+管理端（`Authorization: Bearer <token>`，要求管理员且 24h 会话有效）：
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/api/admin/overview` | 状态计数、最老排队、存储、LLM/账号模式、worker 列表（含 busy/idle/offline 与当前任务） |
+| GET | `/api/admin/users` | 全部用户：角色、管理员会话、任务数、存储、最近活跃、禁用状态 |
+| POST | `/api/admin/users/{id}/disable` / `enable` | 禁用/启用（禁用 = 该用户 token 全端立即 401；不能禁用自己） |
+| GET | `/api/admin/tasks?user_id=&status=&search=` / `/api/admin/tasks/{id}` | 跨用户任务列表 / 详情（含纪要、转写、owner） |
+| POST | `/api/admin/tasks/{id}/requeue` | failed 任务重新排队 |
+| DELETE | `/api/admin/tasks/{id}` | 删除任意用户的任务（含音频） |
 
 ### MCP 端点（AI 客户端直连）
 
