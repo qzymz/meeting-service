@@ -766,7 +766,10 @@ window.showTask = async function (id, silent) {
   $("btnShare").classList.toggle("hidden", !shareReady);
   $("shareOpt").classList.toggle("hidden", !shareReady);
   $("btnUnshare").classList.toggle("hidden", !(shareReady && share.active));
-  $("chkTranscript").checked = !!share.include_transcript;
+  // 未激活时不要被 4 秒轮询覆盖：用户在点「分享」前勾的「含转写」要保留（切任务时重置）
+  if (share.active) $("chkTranscript").checked = !!share.include_transcript;
+  else if (t.id !== window._lastShareTaskId) $("chkTranscript").checked = false;
+  window._lastShareTaskId = t.id;
   $("btnShare").textContent = share.active ? "复制分享链接" : "分享";
   $("taskMeta").textContent =
     `${t.created_at.replace("T", " ").slice(0, 19)} · ${t.duration_sec ? fmtTime(t.duration_sec) : "时长未知"} · ${fmtSize(t.size_bytes)}`
@@ -1063,7 +1066,7 @@ $("btnShare").onclick = async () => {
 $("btnUnshare").onclick = async () => {
   const t = window._currentTask; if (!t) return;
   if (!confirm("撤销分享链接？已经发出去的链接会立即失效。")) return;
-  try { await api(`/api/tasks/${t.id}/share`, {method: "DELETE"}); toast("已撤销分享"); showTask(t.id, true); }
+  try { await api(`/api/tasks/${t.id}/share`, {method: "DELETE"}); toast("已撤销分享"); $("chkTranscript").checked = false; showTask(t.id, true); }
   catch (e) { toast(e.message); }
 };
 $("chkTranscript").onchange = async () => {

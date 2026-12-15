@@ -431,7 +431,8 @@ def create_app() -> FastAPI:
         if share is None:
             raise HTTPException(404, "链接不存在或已被撤销")
         row = db.get_task(share["task_id"])
-        if row is None or row["status"] != "ready":
+        # refining 时保留已有纪要（重跑纪要期间分享页不该 404）
+        if row is None or row["status"] not in (READY, REFINING):
             raise HTTPException(404, "链接不存在或已被撤销")
         db.bump_share_views(share["task_id"])
         names = json.loads(row["speaker_names"] or "{}")
