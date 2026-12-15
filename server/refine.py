@@ -114,7 +114,7 @@ def _llm_chat(prompt: str, max_tokens_default: str = "131072") -> str:
             # ceiling probed on q-api: max_tokens valid range is [1,131072] (glm-5.3-flash 128K max output)
             "max_tokens": int(os.environ.get("MTD_LLM_MAX_TOKENS", max_tokens_default)),
         },
-        timeout=180,
+        timeout=int(os.environ.get("MTD_LLM_TIMEOUT", "300")),
     )
     resp.raise_for_status()
     content = (resp.json()["choices"][0]["message"].get("content") or "").strip()

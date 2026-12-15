@@ -50,7 +50,7 @@ pending --claim--> processing --result--> refining --refine()--> ready
 - worker key 逻辑：`MTD_WORKER_KEY` 为空时自动生成并持久化到 `<data_dir>/.worker_key`，重启不变。
 - 鉴权：用户端 `Authorization: Bearer <token>`（token 存 users 表，登录不改 token；**OAAS 委托模式**下账密由 `MTD_AUTH_PROXY_URL` 指向的平台登录端点校验，本地 users 表退化为无密码身份记录、注册关闭、`/api/health` 暴露 `registration_open`）；模型端 `X-Worker-Key` 单 key（泄露 = 可下载所有用户录音）。
 - 上传是流式写盘 + 边写边查大小上限（`MTD_MAX_UPLOAD_MB`），超限即删；音频落盘路径为 `data/audio/{task_id}{ext}`——用 task_id 而非原始文件名，天然无路径穿越；扩展名白名单在 `server/storage.py::ALLOWED_AUDIO_EXTS`。
-- **refine 异步跑在后台线程**（`server/refine.py`）：worker POST result 后立即返回 `refining`，LLM 纪要在 `threading.Thread` 中执行、`mark_ready` 收尾（`server/app.py` 的 `_finish`）；说话人统计纯本地；LLM 纪要走 OpenAI 兼容接口（`MTD_LLM_*` 三项 env 全填才启用），失败只记 `llm_error` 不影响转写。LLM 请求 timeout 180s（`refine.py::_llm_chat`）。
+- **refine 异步跑在后台线程**（`server/refine.py`）：worker POST result 后立即返回 `refining`，LLM 纪要在 `threading.Thread` 中执行、`mark_ready` 收尾（`server/app.py` 的 `_finish`）；说话人统计纯本地；LLM 纪要走 OpenAI 兼容接口（`MTD_LLM_*` 三项 env 全填才启用），失败只记 `llm_error` 不影响转写。LLM 请求 timeout 默认 300s（`refine.py::_llm_chat`，环境变量 `MTD_LLM_TIMEOUT` 可调）。
 - 搜索：`GET /api/tasks?search=` 在 db.list_tasks 做 SQLite LIKE（命中 original_filename / summary_json / speaker_names，即文件名+纪要+说话人；不搜转写原文——原文检索走 MCP 的 search_transcript）。
 - 越权防护：所有 `/api/tasks*` 端点都比对 `row["user_id"] != user["id"]` → 403。
 - **说话人命名**（v1.1）：`tasks.speaker_names` 列存 `{"S01":"张帆"}` JSON（db.py `_migrate` 做轻量 ALTER 迁移）；`PATCH /api/tasks/{id}/speakers` 合并语义（空值清除，key 必须在 segments 中出现过）；`POST /api/tasks/{id}/refine` 重跑纪要（`mark_refining` 的状态守卫兼作重入锁），改名后由用户手动触发带真名重生成。

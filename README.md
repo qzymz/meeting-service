@@ -149,6 +149,7 @@ python test_split.py        # 切片/说话人对齐单元测试（仅需 numpy�
 | `MTD_LLM_MODEL` | 空 | 模型名，如 `deepseek-chat` / `glm-4.7` / `qwen-plus` |
 | `MTD_LLM_MAX_CHARS` | `24000` | 送入 LLM 的转写文本上限（超长取头尾，中段省略） |
 | `MTD_LLM_MAX_TOKENS` | `131072` | LLM 单次输出 token 上限。思考型模型（如 GLM-5.3）先消耗推理 token 再写正文，上限过低会导致正文为空并记 `llm_error` |
+| `MTD_LLM_TIMEOUT` | `300` | LLM 请求超时（秒）。长转写 + 思考型模型实测约 3 分钟；超时记 `llm_error`，可 POST refine 重试 |
 | `MTD_AUTH_PROXY_URL` | 空 | 账号委托端点（如 OAAS `https://www.oaas.tech/__api/auth_login_apikey`）。空 = 自有账号体系（开放注册）；填了 = 账密交平台校验、注册关闭（`/api/health` 的 `registration_open` 随之为 `false`），登录后发本服务自己的长期 token |
 | `MTD_ADMIN_USERS` | 空 | **独立账号模式**下的管理员名单（逗号分隔用户名）。委托模式忽略此项——角色以平台 `user.role` 为准。管理员权限自登录起 24h 有效 |
 
