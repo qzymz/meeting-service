@@ -220,6 +220,32 @@ def build_tools(db) -> list[Tool]:
         threading.Thread(target=_finish, daemon=True, name=f"refine-mcp-{row['id']}").start()
         return json.dumps({"task_id": row["id"], "status": "refining"}, ensure_ascii=False)
 
+    def create_share_link(user_id: int, args: dict) -> str:
+        from . import auth
+
+        row = _owned_task(db, user_id, int(args["task_id"]))
+        if row["status"] != "ready":
+            raise ToolError(f"task is '{row['status']}', only ready tasks can be shared")
+        include = bool(args.get("include_transcript", False))
+        existing = db.get_share_by_task(row["id"])
+        token = existing["token"] if existing else auth.new_token()
+        share = db.upsert_share(row["id"], token, include)
+        return json.dumps(
+            {
+                "task_id": row["id"],
+                "share_token": share["token"],
+                "include_transcript": bool(share["include_transcript"]),
+                "hint": f"公开只读链接 = <部署地址>/share/{share['token']}（无需登录；再次调用可改 include_transcript，token 不变）",
+            },
+            ensure_ascii=False,
+        )
+
+    def revoke_share_link(user_id: int, args: dict) -> str:
+        row = _owned_task(db, user_id, int(args["task_id"]))
+        if not db.delete_share(row["id"]):
+            raise ToolError("no active share link for this task")
+        return json.dumps({"task_id": row["id"], "revoked": True}, ensure_ascii=False)
+
     return [
         {
             "name": "list_tasks",
@@ -300,6 +326,29 @@ def build_tools(db) -> list[Tool]:
                 "required": ["task_id"],
             },
             "handler": rerun_refine,
+        },
+        {
+            "name": "create_share_link",
+            "description": "为一场已完成的会议生成公开只读分享链接（无需登录即可浏览纪要）。返回 share_token，URL = <部署地址>/share/<token>；可随时用 revoke_share_link 作废。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "task_id": {"type": "integer"},
+                    "include_transcript": {"type": "boolean", "description": "分享页是否同时展示转写全文（默认 false）"},
+                },
+                "required": ["task_id"],
+            },
+            "handler": create_share_link,
+        },
+        {
+            "name": "revoke_share_link",
+            "description": "作废一个会议的公开分享链接（已发出去的链接立即失效 404）。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"task_id": {"type": "integer"}},
+                "required": ["task_id"],
+            },
+            "handler": revoke_share_link,
         },
     ]
 

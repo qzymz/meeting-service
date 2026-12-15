@@ -76,6 +76,8 @@
   .btn.text { background:transparent; color:var(--text-3); box-shadow:none; padding:0 8px; font-weight:500; }
   :root[data-theme="dark"] .btn.text { color:var(--text-3); }
   .btn.text:hover { color:var(--text); background:var(--panel-3); }
+  .share-opt { display:inline-flex; align-items:center; gap:5px; font-size:12px; color:var(--text-3); cursor:pointer; user-select:none; }
+  .share-opt input { accent-color:var(--accent); margin:0; }
   a.btn.disabled-link { opacity:.45; pointer-events:none; }
   .btn.sm { height:30px; padding:0 11px; font-size:12.5px; border-radius:8px; }
   .btn.rec-on, :root[data-theme="dark"] .btn.rec-on { background:var(--err); color:#fff; animation:recPulse 1.8s ease-out infinite; }
@@ -353,6 +355,9 @@
           <button id="btnSRT" class="btn ghost sm">导出 SRT</button>
           <button id="btnJSON" class="btn ghost sm">导出 JSON</button>
           <a id="btnAudio" href="#" class="btn ghost sm">原始音频</a>
+          <button id="btnShare" class="btn ghost sm hidden" title="生成公开只读链接，无需登录即可浏览纪要">分享</button>
+          <label class="share-opt hidden" id="shareOpt" title="分享页同时展示转写全文"><input type="checkbox" id="chkTranscript">含转写</label>
+          <button id="btnUnshare" class="btn text sm hidden" title="作废分享链接">撤销分享</button>
         </div>
       </div>
       <div class="note-meta" id="taskMeta"></div>
@@ -755,6 +760,18 @@ window.showTask = async function (id, silent) {
   const done = t.status === "ready" || t.status === "failed";
   $("btnSRT").disabled = $("btnJSON").disabled = t.status !== "ready";
 
+  // 分享链接（owner 视角）：ready 才可分享；激活时显示撤销与浏览次数
+  const share = t.share || {};
+  const shareReady = t.status === "ready";
+  $("btnShare").classList.toggle("hidden", !shareReady);
+  $("shareOpt").classList.toggle("hidden", !shareReady);
+  $("btnUnshare").classList.toggle("hidden", !(shareReady && share.active));
+  $("chkTranscript").checked = !!share.include_transcript;
+  $("btnShare").textContent = share.active ? "复制分享链接" : "分享";
+  $("taskMeta").textContent =
+    `${t.created_at.replace("T", " ").slice(0, 19)} · ${t.duration_sec ? fmtTime(t.duration_sec) : "时长未知"} · ${fmtSize(t.size_bytes)}`
+    + (share.active ? ` · 分享中（被浏览 ${share.views} 次）` : "");
+
   // 阶段提示（pending / processing / refining）
   const stage = $("stageBox");
   stage.classList.toggle("hidden", done);
@@ -1029,6 +1046,33 @@ $("btnSRT").onclick = () => {
 $("btnJSON").onclick = () => {
   const t = window._currentTask; if (!t) return;
   download(`task_${t.id}.json`, JSON.stringify(t, null, 2), "application/json");
+};
+
+// ------------------------------------------------------------------- share
+// 公开只读链接：无需登录即可浏览纪要（token 即单任务凭证，可随时撤销）
+$("btnShare").onclick = async () => {
+  const t = window._currentTask; if (!t) return;
+  try {
+    const r = await api(`/api/tasks/${t.id}/share`, {method: "POST", body: JSON.stringify({include_transcript: $("chkTranscript").checked})});
+    const url = location.origin + API + "/share/" + r.share_token;
+    try { await navigator.clipboard.writeText(url); toast("分享链接已复制：" + url); }
+    catch { toast("分享链接：" + url); }   // 非安全上下文（http 内网）无剪贴板 API：直接展示
+    showTask(t.id, true);
+  } catch (e) { toast("分享失败: " + e.message); }
+};
+$("btnUnshare").onclick = async () => {
+  const t = window._currentTask; if (!t) return;
+  if (!confirm("撤销分享链接？已经发出去的链接会立即失效。")) return;
+  try { await api(`/api/tasks/${t.id}/share`, {method: "DELETE"}); toast("已撤销分享"); showTask(t.id, true); }
+  catch (e) { toast(e.message); }
+};
+$("chkTranscript").onchange = async () => {
+  const t = window._currentTask; if (!t) return;
+  if (!(t.share && t.share.active)) return;   // 未分享时勾选只作为下次创建的参数
+  try {
+    await api(`/api/tasks/${t.id}/share`, {method: "POST", body: JSON.stringify({include_transcript: $("chkTranscript").checked})});
+    toast($("chkTranscript").checked ? "分享页已包含转写全文" : "分享页已改为仅纪要");
+  } catch (e) { toast(e.message); }
 };
 
 // ------------------------------------------------------------------- init

@@ -101,7 +101,7 @@ worker 并行消费。
 
 浏览器打开 `http://<服务器地址>:8000/` → 注册 → 录音或选择音频/视频文件 →
 等待「已完成」→ 查看说话人分段 / 说话人统计 / AI纪要 → 导出 SRT / JSON。
-管理员登录后顶栏多一个「管理」入口。
+管理员登录后顶栏多一个「管理」入口；纪要可通过「分享」按钮生成**公开只读链接**（无需登录即可浏览，可随时撤销）。
 
 ### 4. 管理控制台（`/admin`，仅管理员）
 
@@ -129,9 +129,10 @@ python test_e2e.py          # 端到端（假worker，无需GPU）
 python test_split.py        # 切片/说话人对齐单元测试（仅需 numpy）
 ```
 
-启动真实服务器子进程 + 假 worker，覆盖 119 项检查：注册登录、OAAS 账号委托、上传鉴权、
+启动真实服务器子进程 + 假 worker，覆盖 140 项检查：注册登录、OAAS 账号委托、上传鉴权、
 原子认领、音频下载一致性、结果入库、说话人统计与改名、会议问答、内容搜索、MCP 协议、
 管理控制台（角色判定、worker 注册表与忙碌推导、跨用户读写、禁用即全端 401、管理员会话过期）、
+分享链接（公开只读面、撤销即 404、token 与用户凭证隔离）、
 越权访问拒绝、租约超时回收、失败上报。
 
 ## 配置项（环境变量）
@@ -175,7 +176,10 @@ worker 端参数（`python -m worker.main --help` 查看全部）：`--chunk-sec
 | PATCH | `/api/tasks/{id}/speakers` | `{names: {"S01": "张帆"}}` 说话人改名（合并语义，空值清除） |
 | POST | `/api/tasks/{id}/refine` | 重跑 LLM 纪要（改名后带真名；llm_error 重试）。异步：refining→ready |
 | POST | `/api/tasks/{id}/ask` | `{question}` → 会议问答 `{mode, answer, citations[]}`（引用带时间戳；LLM 未配置降级 `mode:"local"`） |
-| DELETE | `/api/tasks/{id}` / `/api/tasks?scope=finished|all` | 删除任务（含音频） |
+| POST | `/api/tasks/{id}/share` | 生成公开只读分享链接（仅 ready 任务）：`{share_token, include_transcript, views}`；重复调用只改转写开关，token 不变 |
+| DELETE | `/api/tasks/{id}/share` | 撤销分享链接（已发出的链接立即 404） |
+| GET | `/share/{token}`、`/api/share/{token}` | **公开无鉴权**：分享页与其数据（纪要+说话人统计+可选转写；不含音频/任务id/所属用户）；浏览计数随 GET 递增 |
+| DELETE | `/api/tasks/{id}` / `/api/tasks?scope=finished|all` | 删除任务（含音频，连带撤销分享） |
 
 模型端（`X-Worker-Key: <key>`）：
 
@@ -196,9 +200,7 @@ worker 端参数（`python -m worker.main --help` 查看全部）：`--chunk-sec
 | POST | `/api/admin/users/{id}/disable` / `enable` | 禁用/启用（禁用 = 该用户 token 全端立即 401；不能禁用自己） |
 | GET | `/api/admin/tasks?user_id=&status=&search=` / `/api/admin/tasks/{id}` | 跨用户任务列表 / 详情（含纪要、转写、owner） |
 | POST | `/api/admin/tasks/{id}/requeue` | failed 任务重新排队 |
-| DELETE | `/api/admin/tasks/{id}` | 删除任意用户的任务（含音频） |
-
-### MCP 端点（AI 客户端直连）
+| DELETE | `/api/admin/tasks/{id}` | 删除任意用户的任务（含音频） |### MCP 端点（AI 客户端直连）
 
 `POST /mcp` — 内置无状态 MCP 服务器（Streamable HTTP，JSON-RPC 2.0），认证同用户 token。
 7 个工具：`list_tasks` / `get_task` / `get_transcript`（分页）/ `search_transcript` / `ask_meeting` / `rename_speakers` / `rerun_refine`。

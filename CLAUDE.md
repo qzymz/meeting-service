@@ -18,7 +18,7 @@ pip install -r requirements.txt        # fastapi + uvicorn + requests + numpy + 
 python run_server.py --host 0.0.0.0 --port 8000 [--data-dir data] [--worker-key <key>]
 
 # 端到端测试（唯一测试入口，非 pytest；真实服务器子进程 + 假 worker，无需 GPU）
-python test_e2e.py                     # 端口 8912，数据目录用临时目录，含说话人改名/问答/搜索/OAAS 委托/MCP/管理控制台 共 119 项 check
+python test_e2e.py                     # 端口 8912，数据目录用临时目录，含说话人改名/问答/搜索/OAAS 委托/MCP/管理控制台/分享链接 共 140 项 check
 
 # 模型端 worker（GPU 机器，需先在同一 venv 安装 MOSS-Transcribe-Diarize）
 python -m worker.main --server http://<host>:8000 --worker-key <key> [--once]
@@ -57,6 +57,7 @@ pending --claim--> processing --result--> refining --refine()--> ready
 - **会议问答**（v1.1）：`POST /api/tasks/{id}/ask` → `refine.answer_question()`——中文 2-gram 关键词选段（±1 邻居、12k 字符上限）+ LLM 答案带 [mm:ss] 引用；LLM 未配置/失败降级 `mode:"local"` 返回命中段落。
 - **MCP**（v1.1）：`server/mcp.py` 手写无状态 JSON-RPC（Streamable HTTP 子集，零新依赖）挂 `POST /mcp`；认证复用用户 Bearer token（数据范围=该用户）；7 工具见 `server/mcp.py::build_tools`。e2e 全链路在 test_e2e.py `[mcp]` 段。
 - **管理控制台**（v1.2，`client/admin.html` 挂 `/admin`，接口 `/api/admin/*`）：`require_admin` = `users.role=='admin'` **且** `users.admin_until` 未过期（登录时写入 now+24h，`app.py::ADMIN_SESSION_HOURS`——对齐 OAAS 平台 token 寿命，平台降级最迟一天后生效）。角色来源：委托模式解析平台响应 `user.role`；独立模式看 `MTD_ADMIN_USERS` 名单。`users.disabled=1` 让 `get_user_by_token` 查不到 → 所有面（REST/web/MCP/skill）同一个 choke-point 立即 401。**worker 注册表**（`workers` 表）零协议变更：`/worker/claim` 每次轮询、心跳、result/failure 都 `touch_worker`/`finish_worker`；在线判定 = 60s 内轮询过 **或** 持有未过期租约的 processing 任务（worker 单线程，处理期间不轮询、心跳间隔 lease/3）。
+- **分享链接**（v1.3）：`shares` 表（一任务一链接）；`POST /api/tasks/{id}/share` 生成/改开关（token 不变）、DELETE 撤销；公开面 `GET /share/{token}`（share.html）+ `GET /api/share/{token}`（无鉴权，只暴露纪要+说话人统计+可选转写，无音频/任务id/owner；views 计数）。任务删除连带清理 shares。MCP 有 `create_share_link`/`revoke_share_link` 两工具。
 - 智能体资产：`skill/SKILL.md`（curl 工作流手册，复制到 ~/.claude/skills/ 即用）；可嵌入 Vue3 组件在 `D:\trae\组件\会议转写组件\`（与本网页端同源设计，改动 UI 时两边同步）。
 
 ### worker/main.py（GPU 端）

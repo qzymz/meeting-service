@@ -158,6 +158,22 @@ curl -sS -X POST "$MTDS_URL/api/tasks/N/refine" -H "Authorization: Bearer $MTDS_
 # 异步：状态 ready→refining→ready，之后重新取结果
 ```
 
+### 6. 分享纪要（公开只读链接）
+
+```bash
+# 生成：无需登录即可浏览纪要的链接（token 即单任务凭证，不是用户 token）
+curl -sS -X POST "$MTDS_URL/api/tasks/N/share" \
+  -H "Authorization: Bearer $MTDS_TOKEN" -H "Content-Type: application/json" \
+  -d '{"include_transcript": false}'
+# → {"share_token": "...", "include_transcript": false, "views": 0}
+# 公开 URL：$MTDS_URL/share/<share_token>   （含转写全文传 true；重复调用只改开关，token 不变）
+
+# 撤销（已发出去的链接立即 404）
+curl -sS -X DELETE "$MTDS_URL/api/tasks/N/share" -H "Authorization: Bearer $MTDS_TOKEN"
+```
+
+用户说"把纪要发给谁谁 / 生成个链接给大家看"→ 生成后把 URL 交给用户。注意：链接**不过期**但可随时撤销；分享面只有纪要（和可选转写），不含音频与账号信息。
+
 ## MCP 接入（可选，更顺手；token 与缓存同源）
 
 服务器内置 MCP 端点（与 REST 同一 token、同一数据范围）。注册时**从凭据缓存取 token**（缓存是唯一权威，MCP 配置只是它的衍生品）：
@@ -173,7 +189,7 @@ claude mcp list        # 应显示 meeting … ✔ Connected
 **token 失效时（MCP 工具调用报 401）**：重新 login 更新缓存 → 重跑上面命令覆盖注册（`claude mcp add` 同名即覆盖），一步完成全端续期。
 **账号选择同样遵守取用顺序**：用户没提用户名就先确认，不要默认拿第一个账号注册。
 
-工具：`list_tasks(status?, search?, limit?)` / `get_task` / `get_transcript`（分页）/ `search_transcript` / `ask_meeting` / `rename_speakers` / `rerun_refine`。
+工具：`list_tasks(status?, search?, limit?)` / `get_task` / `get_transcript`（分页）/ `search_transcript` / `ask_meeting` / `rename_speakers` / `rerun_refine` / `create_share_link` / `revoke_share_link`。
 `list_tasks` 的 `search` 与 REST 同义（文件名/纪要/说话人名），**MCP 面不传音频**——上传走 REST 第 1 步。
 典型链路：`list_tasks(search="预算")` → `get_task` → 需要原文时 `get_transcript`/`search_transcript` → `ask_meeting`。
 

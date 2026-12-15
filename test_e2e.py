@@ -544,7 +544,7 @@ def run_tests():
     check("mcp ping", r.json()["result"] == {})
     r = mcp("tools/list")
     tools = r.json()["result"]["tools"]
-    check("mcp tool catalog", len(tools) == 7 and all(t.get("inputSchema") for t in tools), str(len(tools)))
+    check("mcp tool catalog", len(tools) == 9 and all(t.get("inputSchema") for t in tools), str(len(tools)))
 
     def tool(name, arguments):
         res = mcp("tools/call", {"name": name, "arguments": arguments})
@@ -680,6 +680,55 @@ def run_tests():
     check("admin-deleted task gone for owner", r.status_code == 404)
     r = requests.post(f"{BASE}/api/admin/users/{uid}/disable", headers=AUTH)
     check("non-admin cannot disable", r.status_code == 403)
+
+    # -- 分享链接（公开只读页） --------------------------------------------
+    print("[share]")
+    r = requests.post(f"{BASE}/api/tasks/{task5}/share", headers={"Authorization": f"Bearer {other_tok}"}, json={})
+    check("cross-user share forbidden", r.status_code == 403)
+    r = requests.post(f"{BASE}/api/tasks/{task4}/share", headers=AUTH, json={})
+    check("share non-ready rejected", r.status_code == 409, r.text[:120])
+    r = requests.post(f"{BASE}/api/tasks/{task5}/share", headers=AUTH, json={})
+    stok = r.json().get("share_token", "")
+    check("share created", r.status_code == 200 and len(stok) >= 32, r.text[:120])
+    r = requests.get(f"{BASE}/api/tasks/{task5}", headers=AUTH).json()
+    check("owner payload carries share state",
+          r["share"]["active"] is True and r["share"]["token"] == stok and r["share"]["views"] == 0, json.dumps(r.get("share"))[:160])
+
+    r = requests.get(f"{BASE}/share/{stok}")
+    check("share page served", r.status_code == 200 and "分享" in r.text)
+    check("share page has no root-absolute fetch", 'fetch("/' not in r.text)
+    r = requests.get(f"{BASE}/api/share/{stok}")
+    d = r.json()
+    check("public share payload has minutes", r.status_code == 200 and d["summary"]["summary_text"] == MOCK_SUMMARY, r.text[:120])
+    check("share payload hides identity+transcript by default",
+          "transcript" not in d and "id" not in d and "owner" not in d, json.dumps(sorted(d.keys())))
+    check("share views bumped", d["views"] >= 1)
+    r = requests.get(f"{BASE}/api/tasks", headers={"Authorization": f"Bearer {stok}"})
+    check("share token is not a user token", r.status_code == 401)
+
+    r = requests.post(f"{BASE}/api/tasks/{task5}/share", headers=AUTH, json={"include_transcript": True})
+    check("re-share keeps token, flips transcript", r.json()["share_token"] == stok and r.json()["include_transcript"] is True, r.text[:120])
+    d = requests.get(f"{BASE}/api/share/{stok}").json()
+    check("transcript included when enabled", len(d.get("transcript", {}).get("segments", [])) == 3)
+
+    r = requests.get(f"{BASE}/api/share/{'nope' * 16}")
+    check("bad share token 404", r.status_code == 404)
+    r = requests.delete(f"{BASE}/api/tasks/{task5}/share", headers=AUTH)
+    check("share revoked", r.status_code == 200)
+    r = requests.get(f"{BASE}/api/share/{stok}")
+    check("revoked link 404", r.status_code == 404)
+    r = requests.delete(f"{BASE}/api/tasks/{task5}/share", headers=AUTH)
+    check("revoke twice 404", r.status_code == 404)
+    stok2 = requests.post(f"{BASE}/api/tasks/{task5}/share", headers=AUTH, json={}).json()["share_token"]
+    check("re-create issues fresh token", stok2 and stok2 != stok)
+
+    r = mcp("tools/list")
+    check("mcp tool catalog grew to 9", len(r.json()["result"]["tools"]) == 9, str(len(r.json()["result"]["tools"])))
+    r = mcp("tools/call", {"name": "create_share_link", "arguments": {"task_id": task5}})
+    body = json.loads(r.json()["result"]["content"][0]["text"])
+    check("mcp create_share_link", r.json()["result"].get("isError") is not True and body["share_token"] and "/share/" in body["hint"])
+    r = mcp("tools/call", {"name": "revoke_share_link", "arguments": {"task_id": task5}})
+    check("mcp revoke_share_link", json.loads(r.json()["result"]["content"][0]["text"])["revoked"] is True)
 
 
 if __name__ == "__main__":

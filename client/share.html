@@ -1,0 +1,156 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>会议纪要 · 分享</title>
+<style>
+  :root {
+    --bg:#f3f5f9; --panel:#ffffff; --panel-2:#f2f5f9; --line:#e4e9f0; --line-strong:#cdd5e0;
+    --text:#18212c; --text-2:#465466; --text-3:#657285;
+    --accent:#2e5aa8; --accent-weak:#ebf1fa; --accent-ring:rgba(46,90,168,.2);
+    --ok:#23804f; --ok-weak:#e6f4ec; --warn:#8a5f0c; --warn-weak:#faf2dc; --err:#b8434a; --err-weak:#fbeeee;
+    --r-sm:6px; --r:10px; --r-lg:14px;
+    --mono:ui-monospace,"Cascadia Mono","SF Mono",Consolas,monospace;
+  }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font:15px/1.7 system-ui,-apple-system,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif; }
+  .wrap { max-width:760px; margin:0 auto; padding:28px 18px 60px; }
+  .logo-row { display:flex; align-items:center; gap:9px; margin-bottom:18px; color:var(--text-3); font-size:13px; }
+  .logo { width:30px; height:30px; border-radius:9px; background:var(--accent); color:#fff; display:grid; place-items:center; flex-shrink:0; }
+
+  .card { background:var(--panel); border:1px solid var(--line); border-radius:var(--r-lg); padding:20px 22px; margin-bottom:14px; box-shadow:0 1px 2px rgba(22,38,70,.05); }
+  h1 { font-size:19px; margin:0 0 6px; line-height:1.4; overflow-wrap:anywhere; }
+  .meta { display:flex; flex-wrap:wrap; gap:6px 16px; color:var(--text-3); font-size:13px; }
+  .meta b { color:var(--text-2); font-weight:500; }
+  .views { display:inline-flex; align-items:center; gap:5px; }
+  .views::before { content:"◉"; color:var(--ok); font-size:11px; }
+
+  .err-card { text-align:center; padding:56px 22px; }
+  .err-card .big { font-size:42px; margin-bottom:10px; }
+  .err-card p { color:var(--text-2); margin:4px 0; }
+  .err-card .sub { color:var(--text-3); font-size:13px; }
+
+  h2.sec { font-size:16px; margin:0 0 10px; color:var(--text); display:flex; align-items:center; gap:8px; }
+  h2.sec::before { content:""; width:4px; height:16px; background:var(--accent); border-radius:2px; }
+  .summary-body { font-size:14.5px; }
+  .summary-body p { margin:7px 0; }
+  .summary-body ul { margin:6px 0 10px; padding-left:20px; }
+  .summary-body li { margin:4px 0; }
+  .llm-err { background:var(--err-weak); color:var(--err); border-radius:var(--r-sm); padding:10px 12px; font-size:13.5px; }
+  .empty-note { color:var(--text-3); font-size:13.5px; }
+
+  .chips { display:flex; flex-wrap:wrap; gap:8px; }
+  .chip { background:var(--panel-2); border:1px solid var(--line); border-radius:999px; padding:5px 13px; font-size:13px; }
+  .chip b { font-weight:600; }
+  .chip .pct { color:var(--text-3); margin-left:5px; font-size:12px; }
+
+  .seg { display:grid; grid-template-columns:52px 66px 1fr; gap:9px; padding:6px 0; border-bottom:1px dashed var(--line); font-size:13.5px; }
+  .seg:last-child { border-bottom:none; }
+  .seg .t { color:var(--text-3); font-family:var(--mono); font-size:12px; padding-top:2px; }
+  .seg .s { font-weight:600; color:var(--accent); }
+  .seg:nth-child(even) .s { color:#8a5f0c; }
+
+  footer { text-align:center; color:var(--text-3); font-size:12.5px; margin-top:26px; }
+  .loading { text-align:center; color:var(--text-3); padding:60px 0; }
+  .spin { display:inline-block; width:22px; height:22px; border:3px solid var(--line-strong); border-top-color:var(--accent); border-radius:50%; animation:spin .8s linear infinite; }
+  @keyframes spin { to { transform:rotate(360deg); } }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="logo-row">
+    <div class="logo"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><path d="M4 10v4M8 6v12M12 3v18M16 7v10M20 10v4"/></svg></div>
+    <span>会议实录 · 分享的会议纪要（只读）</span>
+  </div>
+
+  <div class="loading" id="loading"><div class="spin"></div><div style="margin-top:10px">正在加载…</div></div>
+  <div class="card err-card hidden" id="goneCard">
+    <div class="big">🔒</div>
+    <p style="font-size:16px;font-weight:600">链接不存在或已被撤销</p>
+    <p class="sub">请向分享者索取新的链接</p>
+  </div>
+  <div id="content" class="hidden"></div>
+</div>
+
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+// API 前缀：本页挂在 <base>/share/<token>，去掉 /share/… 段就是 base（根部署为空，/meeting/ 下为 "/meeting"）
+const API = location.pathname.replace(/\/share\/[^/]*$/, "");
+const TOKEN = location.pathname.split("/").pop();
+
+function escapeHtml(s){ return String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c])); }
+function fmtDur(s){ if (s == null) return "-"; s = Math.round(s); return s >= 3600 ? `${Math.floor(s/3600)}:${String(s%3600/60|0).padStart(2,"0")}:${String(s%60).padStart(2,"0")}` : `${s/60|0}:${String(s%60).padStart(2,"0")}`; }
+function fmtTime(iso){ if (!iso) return "-"; const d = new Date(iso); return isNaN(d) ? iso : d.toLocaleString("zh-CN", {year:"numeric",month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit"}); }
+
+function renderSummaryCards(md){
+  // 每个 `## 标题` 一张卡片；无标题的纯文本整体包一张「会议纪要」卡
+  if (!md) return `<div class="card"><h2 class="sec">会议纪要</h2><p class="empty-note">（这场会议还没有生成纪要）</p></div>`;
+  if (!/^##\s+/m.test(md)) {
+    return `<div class="card"><h2 class="sec">会议纪要</h2><div class="summary-body"><p>${escapeHtml(md)}</p></div></div>`;
+  }
+  let out = "", inList = false, open = false;
+  const closeList = () => { if (inList) { out += "</ul>"; inList = false; } };
+  const closeCard = () => { closeList(); if (open) { out += "</div></div>"; open = false; } };
+  for (const line of md.split(/\n/)) {
+    if (/^##\s+/.test(line)) {
+      closeCard();
+      out += `<div class="card"><h2 class="sec">${escapeHtml(line.replace(/^##\s+/, ""))}</h2><div class="summary-body">`;
+      open = true;
+      continue;
+    }
+    if (/^([-*]|\d+\.)\s+/.test(line)) {
+      if (!inList) { out += "<ul>"; inList = true; }
+      out += `<li>${escapeHtml(line.replace(/^([-*]|\d+\.)\s+/, ""))}</li>`;
+      continue;
+    }
+    if (!line.trim()) { closeList(); continue; }
+    closeList();
+    out += `<p>${escapeHtml(line)}</p>`;
+  }
+  closeCard();
+  return out;
+}
+
+fetch(API + "/api/share/" + encodeURIComponent(TOKEN)).then(r => {
+  if (!r.ok) throw new Error("gone");
+  return r.json();
+}).then(d => {
+  $("loading").classList.add("hidden");
+  const summ = d.summary || {};
+  const llmErr = summ.llm_error ? `<div class="llm-err">纪要生成失败：${escapeHtml(summ.llm_error)}</div>` : "";
+  const speakers = Object.values(d.speakers || {});
+  const segs = (d.transcript && d.transcript.segments) || [];
+  const chips = speakers.length ? `
+    <div class="card"><h2 class="sec">说话人</h2><div class="chips">
+      ${speakers.map(s => `<span class="chip"><b>${escapeHtml(s.name || s.speaker)}</b><span class="pct">${s.segments} 段 · ${fmtDur(s.speech_sec)} · ${Math.round((s.share||0)*100)}%</span></span>`).join("")}
+    </div></div>` : "";
+  const transcript = segs.length ? `
+    <div class="card"><h2 class="sec">转写全文</h2>
+      ${segs.slice(0, 1000).map(s => `<div class="seg"><span class="t">${fmtDur(s.start)}</span><span class="s">${escapeHtml((d.speaker_names || {})[s.speaker] || s.speaker)}</span><span>${escapeHtml(s.text)}</span></div>`).join("")}
+      ${segs.length > 1000 ? `<p class="empty-note">（仅展示前 1000 / 共 ${segs.length} 段）</p>` : ""}
+    </div>` : "";
+  $("content").innerHTML = `
+    <div class="card">
+      <h1>${escapeHtml(d.filename || "会议录音")}</h1>
+      <div class="meta">
+        <span>时长 <b>${fmtDur(d.duration_sec)}</b></span>
+        <span>录制 <b>${fmtTime(d.created_at)}</b></span>
+        <span class="views">被浏览 <b>${d.views || 1}</b> 次</span>
+      </div>
+    </div>
+    ${llmErr ? `<div class="card">${llmErr}</div>` : ""}
+    ${renderSummaryCards(summ.summary_text)}
+    ${chips}
+    ${transcript}
+  `;
+  $("content").classList.remove("hidden");
+  document.title = (d.filename || "会议纪要") + " · 分享";
+}).catch(() => {
+  $("loading").classList.add("hidden");
+  $("goneCard").classList.remove("hidden");
+});
+</script>
+</body>
+</html>

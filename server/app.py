@@ -21,6 +21,7 @@ from .storage import ALLOWED_AUDIO_EXTS, Storage
 
 CLIENT_INDEX = Path(__file__).resolve().parent.parent / "client" / "web" / "index.html"
 ADMIN_INDEX = Path(__file__).resolve().parent.parent / "client" / "admin.html"
+SHARE_INDEX = Path(__file__).resolve().parent.parent / "client" / "share.html"
 
 # Admin sessions must be refreshed by a fresh login at most this often (the OAAS
 # platform's own tokens live 24h, so a demotion there expires here within a day).
@@ -69,6 +70,10 @@ class SpeakerNamesBody(BaseModel):
 
 class AskBody(BaseModel):
     question: str
+
+
+class ShareBody(BaseModel):
+    include_transcript: bool = False
 
 
 def create_app() -> FastAPI:
@@ -180,6 +185,17 @@ def create_app() -> FastAPI:
             payload["speakers"] = {
                 s["speaker"]: s for s in speaker_stats(segments, names)["speakers"]
             }
+            # 分享状态（owner 视角：token 可见，用于拼公开链接）
+            share = db.get_share_by_task(row["id"])
+            if share is not None:
+                payload["share"] = {
+                    "active": True,
+                    "token": share["token"],
+                    "include_transcript": bool(share["include_transcript"]),
+                    "views": share["views"],
+                }
+            else:
+                payload["share"] = {"active": False}
         return payload
 
     # ----------------------------------------------------------- web client
@@ -377,6 +393,64 @@ def create_app() -> FastAPI:
         segments = json.loads(row["segments_json"] or "[]")
         names = json.loads(row.get("speaker_names") or "{}")
         return answer_question(question, segments, names)
+
+    # --------------------------------------------------------- share links
+    @app.post("/api/tasks/{task_id}/share")
+    def create_share(task_id: int, body: ShareBody, user: dict = Depends(current_user)):
+        """One public, read-only link to this task's minutes (per task).
+        Re-POSTing flips the transcript toggle; the token stays so already
+        shared copies keep working until revoked."""
+        row = task_or_404(task_id)
+        if row["user_id"] != user["id"]:
+            raise HTTPException(403, "Not your task")
+        if row["status"] != "ready":
+            raise HTTPException(409, f"Task in status '{row['status']}', only ready tasks can be shared")
+        existing = db.get_share_by_task(task_id)
+        token = existing["token"] if existing else auth.new_token()
+        share = db.upsert_share(task_id, token, body.include_transcript)
+        return {"share_token": share["token"], "include_transcript": bool(share["include_transcript"]),
+                "views": share["views"]}
+
+    @app.delete("/api/tasks/{task_id}/share")
+    def revoke_share(task_id: int, user: dict = Depends(current_user)):
+        row = task_or_404(task_id)
+        if row["user_id"] != user["id"]:
+            raise HTTPException(403, "Not your task")
+        if not db.delete_share(task_id):
+            raise HTTPException(404, "No active share link")
+        return {"revoked": task_id}
+
+    @app.get("/share/{token}")
+    def share_page(token: str):
+        # 公开只读页（无鉴权）：token 本身就是单任务能力凭证
+        return FileResponse(SHARE_INDEX)
+
+    @app.get("/api/share/{token}")
+    def share_payload(token: str):
+        share = db.get_share_by_token(token)
+        if share is None:
+            raise HTTPException(404, "链接不存在或已被撤销")
+        row = db.get_task(share["task_id"])
+        if row is None or row["status"] != "ready":
+            raise HTTPException(404, "链接不存在或已被撤销")
+        db.bump_share_views(share["task_id"])
+        names = json.loads(row["speaker_names"] or "{}")
+        segments = json.loads(row["segments_json"] or "[]")
+        payload = {
+            "filename": row["original_filename"],
+            "duration_sec": row["duration_sec"],
+            "created_at": row["created_at"],
+            "speaker_names": names,
+            "speakers": {s["speaker"]: s for s in speaker_stats(segments, names)["speakers"]},
+            "summary": json.loads(row["summary_json"] or "null"),
+            "views": share["views"] + 1,
+            "include_transcript": bool(share["include_transcript"]),
+        }
+        # 注意：不含 owner、task id、音频——分享面只暴露纪要与（可选的）转写
+        if share["include_transcript"]:
+            payload["transcript"] = {"segments": segments}
+        return payload
+
 
     # ----------------------------------------------------------- worker API
 

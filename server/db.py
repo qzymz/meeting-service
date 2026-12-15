@@ -55,6 +55,14 @@ CREATE TABLE IF NOT EXISTS workers (
     tasks_done INTEGER NOT NULL DEFAULT 0,
     tasks_failed INTEGER NOT NULL DEFAULT 0
 );
+
+CREATE TABLE IF NOT EXISTS shares (
+    task_id INTEGER PRIMARY KEY,
+    token TEXT UNIQUE NOT NULL,
+    include_transcript INTEGER NOT NULL DEFAULT 0,
+    views INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+);
 """
 
 # Statuses visible to clients and workers.
@@ -254,6 +262,7 @@ class Database:
 
     def delete_task(self, task_id: int, user_id: int) -> bool:
         with self._lock, self._conn:
+            self._conn.execute("DELETE FROM shares WHERE task_id = ?", (task_id,))
             cur = self._conn.execute(
                 "DELETE FROM tasks WHERE id = ? AND user_id = ?", (task_id, user_id)
             )
@@ -261,6 +270,10 @@ class Database:
 
     def delete_finished(self, user_id: int) -> int:
         with self._lock, self._conn:
+            self._conn.execute(
+                "DELETE FROM shares WHERE task_id IN (SELECT id FROM tasks WHERE user_id = ? AND status IN ('ready', 'failed'))",
+                (user_id,),
+            )
             cur = self._conn.execute(
                 "DELETE FROM tasks WHERE user_id = ? AND status IN ('ready', 'failed')",
                 (user_id,),
@@ -269,6 +282,10 @@ class Database:
 
     def delete_all(self, user_id: int) -> int:
         with self._lock, self._conn:
+            self._conn.execute(
+                "DELETE FROM shares WHERE task_id IN (SELECT id FROM tasks WHERE user_id = ?)",
+                (user_id,),
+            )
             cur = self._conn.execute(
                 "DELETE FROM tasks WHERE user_id = ?", (user_id,)
             )
@@ -401,6 +418,7 @@ class Database:
 
     def delete_task_any(self, task_id: int) -> bool:
         with self._lock, self._conn:
+            self._conn.execute("DELETE FROM shares WHERE task_id = ?", (task_id,))
             cur = self._conn.execute("DELETE FROM tasks WHERE id = ?", (task_id,))
             return cur.rowcount > 0
 
@@ -433,6 +451,35 @@ class Database:
     def list_workers(self) -> list[sqlite3.Row]:
         with self._lock:
             return self._conn.execute("SELECT * FROM workers ORDER BY worker_id").fetchall()
+
+    # ----------------------------------------------------------- share links
+    def upsert_share(self, task_id: int, token: str, include_transcript: bool) -> sqlite3.Row:
+        """One share link per task. Re-POSTing updates the transcript toggle
+        only — the token stays, so already-copied links keep working."""
+        with self._lock, self._conn:
+            self._conn.execute(
+                "INSERT INTO shares (task_id, token, include_transcript, created_at) VALUES (?, ?, ?, ?)"
+                " ON CONFLICT(task_id) DO UPDATE SET include_transcript = excluded.include_transcript",
+                (task_id, token, 1 if include_transcript else 0, utcnow()),
+            )
+            return self._conn.execute("SELECT * FROM shares WHERE task_id = ?", (task_id,)).fetchone()
+
+    def delete_share(self, task_id: int) -> bool:
+        with self._lock, self._conn:
+            cur = self._conn.execute("DELETE FROM shares WHERE task_id = ?", (task_id,))
+            return cur.rowcount > 0
+
+    def get_share_by_token(self, token: str) -> sqlite3.Row | None:
+        with self._lock:
+            return self._conn.execute("SELECT * FROM shares WHERE token = ?", (token,)).fetchone()
+
+    def get_share_by_task(self, task_id: int) -> sqlite3.Row | None:
+        with self._lock:
+            return self._conn.execute("SELECT * FROM shares WHERE task_id = ?", (task_id,)).fetchone()
+
+    def bump_share_views(self, task_id: int) -> None:
+        with self._lock, self._conn:
+            self._conn.execute("UPDATE shares SET views = views + 1 WHERE task_id = ?", (task_id,))
 
 
 def json_dumps(obj) -> str:
