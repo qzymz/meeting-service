@@ -697,6 +697,8 @@ def run_tests():
     r = requests.get(f"{BASE}/share/{stok}")
     check("share page served", r.status_code == 200 and "分享" in r.text)
     check("share page has no root-absolute fetch", 'fetch("/' not in r.text)
+    # .hidden 必须有样式规则：否则「正在加载」与「链接已失效」两个块永远同时可见（生产事故 2026-12-15）
+    check("share page hides inert blocks (has .hidden rule)", ".hidden{display:none" in r.text.replace(" ", ""))
     r = requests.get(f"{BASE}/api/share/{stok}")
     d = r.json()
     check("public share payload has minutes", r.status_code == 200 and d["summary"]["summary_text"] == MOCK_SUMMARY, r.text[:120])
