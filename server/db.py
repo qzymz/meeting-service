@@ -41,7 +41,8 @@ CREATE TABLE IF NOT EXISTS tasks (
     worker_meta TEXT,
     summary_json TEXT,
     speaker_names TEXT,
-    error TEXT
+    error TEXT,
+    progress_json TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status, created_at);
@@ -75,7 +76,7 @@ FAILED = "failed"
 TASK_COLUMNS = (
     "id, user_id, status, original_filename, audio_ext, size_bytes, duration_sec, "
     "created_at, updated_at, claimed_by, lease_until, attempts, transcript_text, "
-    "segments_json, worker_meta, summary_json, speaker_names, error"
+    "segments_json, worker_meta, summary_json, speaker_names, error, progress_json"
 )
 
 
@@ -104,6 +105,9 @@ class Database:
         cols = {r[1] for r in self._conn.execute("PRAGMA table_info(tasks)")}
         if "speaker_names" not in cols:
             self._conn.execute("ALTER TABLE tasks ADD COLUMN speaker_names TEXT")
+        # 转写进度（v1.4）：worker 每完成一个分块上报一次，前端进度条读取
+        if "progress_json" not in cols:
+            self._conn.execute("ALTER TABLE tasks ADD COLUMN progress_json TEXT")
         # 管理界面（v1.2）：角色 + 管理员会话有效期 + 管理员禁用开关
         ucols = {r[1] for r in self._conn.execute("PRAGMA table_info(users)")}
         if "role" not in ucols:
@@ -203,7 +207,7 @@ class Database:
         with self._lock, self._conn:
             cur = self._conn.execute(
                 "UPDATE tasks SET status = ?, claimed_by = ?, lease_until = ?,"
-                " attempts = attempts + 1, updated_at = ?"
+                " attempts = attempts + 1, progress_json = NULL, updated_at = ?"
                 " WHERE id = ("
                 "   SELECT id FROM tasks"
                 "   WHERE status = ? OR (status = ? AND lease_until < ?)"
@@ -227,6 +231,16 @@ class Database:
             )
             return cur.rowcount > 0
 
+    def set_progress(self, task_id: int, progress: dict | None) -> bool:
+        """Worker-reported transcription progress (chunk i/n). Stored as JSON on
+        the processing task; cleared on next claim / terminal state."""
+        with self._lock, self._conn:
+            cur = self._conn.execute(
+                "UPDATE tasks SET progress_json = ?, updated_at = ? WHERE id = ? AND status = ?",
+                (json_dumps(progress) if progress is not None else None, utcnow(), task_id, PROCESSING),
+            )
+            return cur.rowcount > 0
+
     def store_result(
         self,
         task_id: int,
@@ -238,7 +252,8 @@ class Database:
         with self._lock, self._conn:
             cur = self._conn.execute(
                 "UPDATE tasks SET status = ?, transcript_text = ?, segments_json = ?,"
-                " duration_sec = COALESCE(?, duration_sec), worker_meta = ?, updated_at = ?"
+                " duration_sec = COALESCE(?, duration_sec), worker_meta = ?, progress_json = NULL,"
+                " updated_at = ?"
                 " WHERE id = ? AND status = ?",
                 (
                     REFINING,
@@ -295,7 +310,7 @@ class Database:
         with self._lock, self._conn:
             cur = self._conn.execute(
                 "UPDATE tasks SET status = ?, claimed_by = NULL, lease_until = NULL,"
-                " error = NULL, updated_at = ? WHERE id = ? AND status = ?",
+                " error = NULL, progress_json = NULL, updated_at = ? WHERE id = ? AND status = ?",
                 (PENDING, utcnow(), task_id, FAILED),
             )
             return cur.rowcount > 0
@@ -331,7 +346,7 @@ class Database:
     def mark_failed(self, task_id: int, error: str, from_statuses: tuple[str, ...] = (PENDING, PROCESSING)) -> bool:
         with self._lock, self._conn:
             cur = self._conn.execute(
-                f"UPDATE tasks SET status = ?, error = ?, updated_at = ?"
+                f"UPDATE tasks SET status = ?, error = ?, progress_json = NULL, updated_at = ?"
                 f" WHERE id = ? AND status IN ({','.join('?' * len(from_statuses))})",
                 (FAILED, error[:2000], utcnow(), task_id, *from_statuses),
             )

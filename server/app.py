@@ -64,6 +64,16 @@ class FailureBody(BaseModel):
     error: str
 
 
+class ProgressBody(BaseModel):
+    # {"mode": "chunked"|"single", "chunk": 已完成的块数, "total": 总块数,
+    #  "chunks_done": n, "generated_tokens": n, ...} —— worker 每完成一块上报一次
+    chunk: int | None = None
+    total: int | None = None
+    mode: str | None = None
+    generated_tokens: int | None = None
+    elapsed_sec: float | None = None
+
+
 class SpeakerNamesBody(BaseModel):
     names: dict[str, str]
 
@@ -175,6 +185,10 @@ def create_app() -> FastAPI:
         }
         names = json.loads(row.get("speaker_names") or "{}")
         payload["speaker_names"] = names
+        # 转写进度（仅 processing 任务有；worker 每完成一个分块上报一次）
+        prog = json.loads(row.get("progress_json") or "null") if row.get("progress_json") else None
+        if row["status"] == "processing":
+            payload["progress"] = prog or {"mode": "single", "chunk": 0, "total": 1}
         if include_result and row["status"] == "ready":
             segments = json.loads(row["segments_json"] or "[]")
             payload["transcript"] = {
@@ -489,6 +503,18 @@ def create_app() -> FastAPI:
         if not db.renew_lease(task_id, worker_id, settings.lease_seconds):
             raise HTTPException(409, "Task not claimable by this worker")
         db.touch_worker(worker_id)
+        return {"ok": True}
+
+    @app.post("/worker/tasks/{task_id}/progress")
+    def report_progress(task_id: int, body: ProgressBody, _: None = Depends(require_worker)):
+        """Worker reports chunk-level progress (chunked long audio) so the web
+        client can show a real progress bar instead of an indeterminate spinner."""
+        row = task_or_404(task_id)
+        if row["status"] != PROCESSING:
+            raise HTTPException(409, f"Task in status '{row['status']}', expected '{PROCESSING}'")
+        prog = {k: v for k, v in body.model_dump().items() if v is not None}
+        if not db.set_progress(task_id, prog):
+            raise HTTPException(409, "Task not processing")
         return {"ok": True}
 
     @app.post("/worker/tasks/{task_id}/result")

@@ -258,6 +258,9 @@
   .note:has(#taskStatus.pending) .steps li:nth-child(1) i, .note:has(#taskStatus.processing) .steps li:nth-child(2) i, .note:has(#taskStatus.refining) .steps li:nth-child(3) i { border-color:var(--accent); color:var(--accent); box-shadow:0 0 0 4px var(--accent-ring); animation:stepPulse 1.8s ease-in-out infinite; }
   @keyframes stepPulse { 50% { box-shadow:0 0 0 7px transparent; } }
   .stage { display:flex; gap:10px; align-items:center; color:var(--text-2); font-size:13.5px; justify-content:center; text-align:center; text-wrap:pretty; }
+  .stage-progress { height:6px; background:var(--panel-3); border-radius:3px; overflow:hidden; margin:16px auto 0; max-width:420px; }
+  .stage-progress > div { height:100%; background:var(--accent); border-radius:3px; width:0%; transition:width .3s; }
+  .stage-sub { text-align:center; color:var(--text-3); font-size:12.5px; margin-top:8px; }
   .spin { width:15px; height:15px; border:2px solid var(--line-strong); border-top-color:var(--accent); border-radius:50%; animation:rot .8s linear infinite; flex-shrink:0; }
   @keyframes rot { to { transform:rotate(360deg); } }
 
@@ -369,6 +372,8 @@
       <div id="stageBox" class="stage-card hidden">
         <ol class="steps"><li><i></i>排队</li><li><i></i>转写</li><li><i></i>生成纪要</li></ol>
         <div class="stage"><span class="spin"></span><span id="stageText"></span></div>
+        <div class="stage-progress hidden" id="stageProgress"><div id="stageProgressBar"></div></div>
+        <div class="stage-sub hidden" id="stageSub"></div>
       </div>
 
       <div id="playerCard" class="card hidden">
@@ -738,6 +743,25 @@ function renderTaskList() {
     </div>`).join("");
 }
 
+// 转写进度条：worker 处理长音频时按分块上报 progress（chunk/total）。
+// 只有 processing 且有 chunk>0 才显示分段进度；单块 / 排队 / 纪要阶段不显示条。
+function renderStageProgress(t) {
+  const box = $("stageProgress"), bar = $("stageProgressBar"), sub = $("stageSub");
+  const p = t.progress;
+  const chunks = p && p.total > 1 ? p.total : 0;
+  const doneChunks = p && p.chunk != null ? p.chunk : 0;
+  if (t.status === "processing" && chunks && doneChunks >= 0) {
+    box.classList.remove("hidden");
+    const pct = Math.min(100, Math.round(100 * doneChunks / chunks));
+    bar.style.width = pct + "%";
+    sub.classList.remove("hidden");
+    sub.textContent = `已完成 ${doneChunks} / ${chunks} 块（${pct}%）`;
+  } else {
+    box.classList.add("hidden");
+    sub.classList.add("hidden");
+  }
+}
+
 window.showTask = async function (id, silent) {
   currentTaskId = id;
   let t;
@@ -779,6 +803,7 @@ window.showTask = async function (id, silent) {
   const stage = $("stageBox");
   stage.classList.toggle("hidden", done);
   $("stageText").textContent = STAGE_TEXT[t.status] || t.status;
+  renderStageProgress(t);
 
   const names = t.speaker_names || {};
   const segs = (t.transcript && t.transcript.segments) || [];

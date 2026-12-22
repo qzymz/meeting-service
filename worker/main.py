@@ -97,6 +97,7 @@ class Worker:
         self._model = None
         self._processor = None
         self._embed_fn = None
+        self._progress_task_id: int | None = None
 
     # ------------------------------------------------------------- helpers
 
@@ -165,6 +166,25 @@ class Worker:
             ).raise_for_status()
         except Exception:
             LOGGER.error("failed to report failure for task %s", task_id, exc_info=True)
+
+    def _report_progress(self, chunk: int, total: int, mode: str = "chunked",
+                         generated_tokens: int | None = None) -> None:
+        """Best-effort progress report (never fails the task)."""
+        task_id = self._progress_task_id
+        if task_id is None:
+            return
+        body = {"mode": mode, "chunk": chunk, "total": total}
+        if generated_tokens is not None:
+            body["generated_tokens"] = generated_tokens
+        try:
+            requests.post(
+                f"{self.server}/worker/tasks/{task_id}/progress",
+                headers=self._headers(),
+                json=body,
+                timeout=10,
+            )
+        except Exception:
+            LOGGER.debug("progress report failed for task %s", task_id, exc_info=True)
 
     def _ensure_model(self):
         if self._model is None:
@@ -277,6 +297,7 @@ class Worker:
         wave = load_audio_item(str(audio_path), sampling_rate=16000)
         parts = split_wave(wave, 16000, self.chunk_seconds, self.split_search_window)
         LOGGER.info("split into %d chunks", len(parts))
+        self._report_progress(0, len(parts), "chunked", 0)
 
         embed_fn = self._embedder()
         aligner = SpeakerAligner(self.align_threshold)
@@ -348,6 +369,7 @@ class Worker:
                     "chunk %d/%d: %d segments, %d tokens (%.0fs of audio)",
                     i + 1, len(parts), len(segments), result["generated_tokens"], chunk_dur,
                 )
+                self._report_progress(i + 1, len(parts), "chunked", generated)
             finally:
                 chunk_path.unlink(missing_ok=True)
 
@@ -391,6 +413,7 @@ class Worker:
         try:
             LOGGER.info("task %d: downloading %s (%d bytes)...", task_id, task["filename"], task["size_bytes"])
             audio_path = self._download(task)
+            self._progress_task_id = task_id
             text, segments, meta = self.transcribe(audio_path, task.get("duration_sec"))
             duration = task.get("duration_sec") or self._probe_duration(audio_path)
             resp = requests.post(
@@ -411,6 +434,7 @@ class Worker:
             self._fail(task_id, f"{type(exc).__name__}: {exc}")
         finally:
             stop.set()
+            self._progress_task_id = None
             if audio_path is not None:
                 audio_path.unlink(missing_ok=True)
 

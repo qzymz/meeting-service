@@ -129,7 +129,7 @@ python test_e2e.py          # 端到端（假worker，无需GPU）
 python test_split.py        # 切片/说话人对齐单元测试（仅需 numpy）
 ```
 
-启动真实服务器子进程 + 假 worker，覆盖 140 项检查：注册登录、OAAS 账号委托、上传鉴权、
+启动真实服务器子进程 + 假 worker，覆盖 146 项检查：注册登录、OAAS 账号委托、上传鉴权、
 原子认领、音频下载一致性、结果入库、说话人统计与改名、会议问答、内容搜索、MCP 协议、
 管理控制台（角色判定、worker 注册表与忙碌推导、跨用户读写、禁用即全端 401、管理员会话过期）、
 分享链接（公开只读面、撤销即 404、token 与用户凭证隔离）、
@@ -189,6 +189,7 @@ worker 端参数（`python -m worker.main --help` 查看全部）：`--chunk-sec
 | POST | `/worker/claim?worker_id=w1` | 原子认领一个任务（无任务返回 `{"task": null}`） |
 | GET | `/worker/tasks/{id}/audio` | 下载音频 |
 | POST | `/worker/tasks/{id}/heartbeat` | 续租 |
+| POST | `/worker/tasks/{id}/progress` | 转写进度 `{mode, chunk, total}`（长音频分块时每完成一块上报；前端据此画进度条，完成即清空） |
 | POST | `/worker/tasks/{id}/result` | `{text, segments, duration_sec, worker_meta}` |
 | POST | `/worker/tasks/{id}/failure` | `{error}` |
 

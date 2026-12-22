@@ -323,6 +323,20 @@ def run_tests():
     r = requests.get(f"{BASE}/worker/tasks/{task_id}/audio")
     check("download without key rejected", r.status_code == 401)
 
+    # -- 转写进度上报（长音频分块时前端进度条数据源）--------------------------
+    r = requests.post(
+        f"{BASE}/worker/tasks/{task_id}/progress",
+        headers=WKEY, json={"mode": "chunked", "chunk": 1, "total": 5},
+    )
+    check("progress report accepted", r.status_code == 200, r.text[:120])
+    r = requests.get(f"{BASE}/api/tasks/{task_id}", headers=AUTH).json()
+    check("task carries progress", r.get("progress") == {"mode": "chunked", "chunk": 1, "total": 5}, json.dumps(r.get("progress")))
+    r = requests.post(f"{BASE}/worker/tasks/{task_id}/progress", headers=WKEY, json={"chunk": 2, "total": 5})
+    r = requests.get(f"{BASE}/api/tasks/{task_id}", headers=AUTH).json()
+    check("progress updates", r["progress"]["chunk"] == 2 and r["progress"]["total"] == 5, json.dumps(r.get("progress")))
+    r = requests.post(f"{BASE}/worker/tasks/{task_id}/progress", json={"chunk": 3, "total": 5})
+    check("progress requires worker key", r.status_code == 401)
+
     segments = [
         {"start": 0.5, "end": 2.0, "speaker": "S01", "text": "大家好，我们开始会议。"},
         {"start": 2.2, "end": 3.0, "speaker": "S02", "text": "好的。"},
@@ -343,6 +357,7 @@ def run_tests():
 
     r = wait_ready(task_id, AUTH)
     check("task ready after async refine", r["status"] == "ready", json.dumps(r)[:300])
+    check("progress cleared once done", r.get("progress") is None)
     check("transcript stored", r["transcript"]["segments"] == segments)
     stats = r["summary"]["stats"]
     check("speaker stats", stats["speaker_count"] == 2 and stats["speech_sec"] == 2.3, json.dumps(stats))
