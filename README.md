@@ -129,9 +129,10 @@ python test_e2e.py          # 端到端（假worker，无需GPU）
 python test_split.py        # 切片/说话人对齐单元测试（仅需 numpy）
 ```
 
-启动真实服务器子进程 + 假 worker，覆盖 146 项检查：注册登录、OAAS 账号委托、上传鉴权、
+启动真实服务器子进程 + 假 worker，覆盖 156 项检查：注册登录、OAAS 账号委托、上传鉴权、
 原子认领、音频下载一致性、结果入库、说话人统计与改名、会议问答、内容搜索、MCP 协议、
 管理控制台（角色判定、worker 注册表与忙碌推导、跨用户读写、禁用即全端 401、管理员会话过期）、
+会议标题改名（`display_name`：任意状态可改、空串回退原始文件名、旧接口兼容）、
 分享链接（公开只读面、撤销即 404、token 与用户凭证隔离）、
 越权访问拒绝、租约超时回收、失败上报。
 
@@ -175,6 +176,7 @@ worker 端参数（`python -m worker.main --help` 查看全部）：`--chunk-sec
 | GET | `/api/tasks?search=关键词` / `/api/tasks/{id}` | 任务列表（search 命中文件名 / AI 纪要内容 / 说话人名字）/ 详情（ready 时含 transcript+summary+speakers） |
 | GET | `/api/tasks/{id}/audio` | 下载原始音频 |
 | PATCH | `/api/tasks/{id}/speakers` | `{names: {"S01": "张帆"}}` 说话人改名（合并语义，空值清除） |
+| PATCH | `/api/tasks/{id}/title` | `{title: "年终复盘会"}` 会议标题改名（最多 120 字，任意状态可改；空串清除自定义标题、回退到上传时的原始文件名）。任务详情的 `filename` 始终是展示名，`original_filename` 保留原文件名 |
 | POST | `/api/tasks/{id}/refine` | 重跑 LLM 纪要（改名后带真名；llm_error 重试）。异步：refining→ready |
 | POST | `/api/tasks/{id}/ask` | `{question}` → 会议问答 `{mode, answer, citations[]}`（引用带时间戳；LLM 未配置降级 `mode:"local"`） |
 | POST | `/api/tasks/{id}/share` | 生成公开只读分享链接（仅 ready 任务）：`{share_token, include_transcript, views}`；重复调用只改转写开关，token 不变 |
@@ -205,7 +207,7 @@ worker 端参数（`python -m worker.main --help` 查看全部）：`--chunk-sec
 | DELETE | `/api/admin/tasks/{id}` | 删除任意用户的任务（含音频） |### MCP 端点（AI 客户端直连）
 
 `POST /mcp` — 内置无状态 MCP 服务器（Streamable HTTP，JSON-RPC 2.0），认证同用户 token。
-7 个工具：`list_tasks` / `get_task` / `get_transcript`（分页）/ `search_transcript` / `ask_meeting` / `rename_speakers` / `rerun_refine`。
+10 个工具：`list_tasks` / `get_task` / `get_transcript`（分页）/ `search_transcript` / `ask_meeting` / `rename_speakers` / `rename_task` / `rerun_refine` / `create_share_link` / `revoke_share_link`。
 
 ```bash
 # token 从本地凭据缓存取（skill 的"配置"一节），Windows 用 expanduser 而非 $HOME

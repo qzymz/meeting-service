@@ -143,6 +143,17 @@ curl -sS -X POST "$MTDS_URL/api/tasks/N/ask" \
 
 `mode:"local"` 表示 LLM 未启用，`citations` 仍是关键词命中的原文段落。同步接口最长约 3 分钟。
 
+### 4.5 给会议改标题
+
+录音文件名（如 `录音_2026-12-22-18-15-29.webm`）可以直接改成有意义的标题（任意状态可改，最多 120 字；空串恢复原始文件名）：
+
+```bash
+curl -sS -X PATCH "$MTDS_URL/api/tasks/N/title"   -H "Authorization: Bearer $MTDS_TOKEN" -H "Content-Type: application/json"   -d '{"title": "年终复盘会"}'
+# → {task_id, filename: "年终复盘会", display_name: "年终复盘会", original_filename: "录音_2026-12-22-18-15-29.webm"}
+```
+
+MCP 工具 `rename_task(task_id, title)` 同效。任务详情的 `filename` 从此就是标题，导出（SRT/JSON）与音频下载也用标题。
+
 ### 5. 给说话人改名（S01 → 真名）
 
 ```bash
@@ -189,7 +200,7 @@ claude mcp list        # 应显示 meeting … ✔ Connected
 **token 失效时（MCP 工具调用报 401）**：重新 login 更新缓存 → 重跑上面命令覆盖注册（`claude mcp add` 同名即覆盖），一步完成全端续期。
 **账号选择同样遵守取用顺序**：用户没提用户名就先确认，不要默认拿第一个账号注册。
 
-工具：`list_tasks(status?, search?, limit?)` / `get_task` / `get_transcript`（分页）/ `search_transcript` / `ask_meeting` / `rename_speakers` / `rerun_refine` / `create_share_link` / `revoke_share_link`。
+工具：`list_tasks(status?, search?, limit?)` / `get_task` / `get_transcript`（分页）/ `search_transcript` / `ask_meeting` / `rename_speakers` / `rename_task` / `rerun_refine` / `create_share_link` / `revoke_share_link`。
 `list_tasks` 的 `search` 与 REST 同义（文件名/纪要/说话人名），**MCP 面不传音频**——上传走 REST 第 1 步。
 典型链路：`list_tasks(search="预算")` → `get_task` → 需要原文时 `get_transcript`/`search_transcript` → `ask_meeting`。
 

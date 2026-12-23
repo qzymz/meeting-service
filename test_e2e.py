@@ -502,6 +502,23 @@ def run_tests():
     )
     check("cross-user rename forbidden", r.status_code == 403)
 
+    # -- 会议标题改可改名（display_name），空串恢复原始文件名 -----------------
+    print("[task title rename]")
+    r = requests.patch(f"{BASE}/api/tasks/{task5}/title", headers=AUTH, json={"title": " 年终复盘会 "})
+    check("title set", r.status_code == 200 and r.json()["filename"] == "年终复盘会" and r.json()["original_filename"] == "qa.wav", r.text)
+    r = requests.get(f"{BASE}/api/tasks/{task5}", headers=AUTH).json()
+    check("task payload filename is title", r["filename"] == "年终复盘会" and r["display_name"] == "年终复盘会")
+    r = requests.get(f"{BASE}/api/tasks", params={"search": "年终复盘"}, headers=AUTH).json()
+    check("search hits new title", [t["id"] for t in r["tasks"]] == [task5], str([t["id"] for t in r["tasks"]]))
+    r = requests.patch(f"{BASE}/api/tasks/{task5}/title", headers={"Authorization": f"Bearer {other_tok}"}, json={"title": "hijack"})
+    check("cross-user title rename forbidden", r.status_code == 403)
+    r = requests.patch(f"{BASE}/api/tasks/{task5}/title", headers=AUTH, json={"title": "x" * 121})
+    check("title too long rejected", r.status_code == 400)
+    r = requests.patch(f"{BASE}/api/tasks/{task5}/title", headers=AUTH, json={"title": "   "})
+    check("blank title clears to original filename", r.status_code == 200 and r.json()["filename"] == "qa.wav" and r.json()["display_name"] == "", r.text)
+    r = requests.patch(f"{BASE}/api/tasks/{task5}/title", headers=AUTH, json={"title": "预算会"})
+    check("title can be set again", r.status_code == 200 and r.json()["filename"] == "预算会")
+
     r = requests.post(f"{BASE}/api/tasks/{task5}/refine", headers=AUTH)
     check("refine rerun accepted", r.status_code == 200 and r.json()["status"] == "refining", r.text)
     mid_detail = requests.get(f"{BASE}/api/tasks/{task5}", headers=AUTH).json()
@@ -559,7 +576,7 @@ def run_tests():
     check("mcp ping", r.json()["result"] == {})
     r = mcp("tools/list")
     tools = r.json()["result"]["tools"]
-    check("mcp tool catalog", len(tools) == 9 and all(t.get("inputSchema") for t in tools), str(len(tools)))
+    check("mcp tool catalog", len(tools) == 10 and all(t.get("inputSchema") for t in tools), str(len(tools)))
 
     def tool(name, arguments):
         res = mcp("tools/call", {"name": name, "arguments": arguments})
@@ -579,6 +596,12 @@ def run_tests():
     check("mcp ask_meeting", body["mode"] == "llm" and body["answer"] == MOCK_SUMMARY)
     body = tool("rename_speakers", {"task_id": task5, "names": {"S02": "莉莉"}})
     check("mcp rename_speakers merges", body["speaker_names"] == {"S01": "张帆", "S02": "莉莉"}, json.dumps(body))
+    body = tool("rename_task", {"task_id": task5, "title": "MCP 改的标题"})
+    check("mcp rename_task", body["filename"] == "MCP 改的标题" and body["original_filename"] == "qa.wav", json.dumps(body, ensure_ascii=False))
+    body = tool("get_task", {"task_id": task5})
+    check("mcp get_task uses new title", body["filename"] == "MCP 改的标题", body["filename"])
+    body = tool("rename_task", {"task_id": task5, "title": ""})
+    check("mcp rename_task blank restores original", body["filename"] == "qa.wav", json.dumps(body, ensure_ascii=False))
 
     r = mcp("tools/call", {"name": "rename_speakers", "arguments": {"task_id": task5, "names": {"S99": "x"}}})
     check("mcp tool error is isError", r.json()["result"].get("isError") is True)
@@ -740,7 +763,7 @@ def run_tests():
     check("re-create issues fresh token", stok2 and stok2 != stok)
 
     r = mcp("tools/list")
-    check("mcp tool catalog grew to 9", len(r.json()["result"]["tools"]) == 9, str(len(r.json()["result"]["tools"])))
+    check("mcp tool catalog grew to 10", len(r.json()["result"]["tools"]) == 10, str(len(r.json()["result"]["tools"])))
     r = mcp("tools/call", {"name": "create_share_link", "arguments": {"task_id": task5}})
     body = json.loads(r.json()["result"]["content"][0]["text"])
     check("mcp create_share_link", r.json()["result"].get("isError") is not True and body["share_token"] and "/share/" in body["hint"])

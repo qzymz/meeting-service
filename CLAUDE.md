@@ -18,7 +18,7 @@ pip install -r requirements.txt        # fastapi + uvicorn + requests + numpy + 
 python run_server.py --host 0.0.0.0 --port 8000 [--data-dir data] [--worker-key <key>]
 
 # 端到端测试（唯一测试入口，非 pytest；真实服务器子进程 + 假 worker，无需 GPU）
-python test_e2e.py                     # 端口 8912，数据目录用临时目录，含说话人改名/问答/搜索/OAAS 委托/MCP/管理控制台/分享链接/转写进度 共 146 项 check
+python test_e2e.py                     # 端口 8912，数据目录用临时目录，含说话人改名/问答/搜索/OAAS 委托/MCP/管理控制台/分享链接/转写进度/标题改名 共 156 项 check
 
 # 模型端 worker（GPU 机器，需先在同一 venv 安装 MOSS-Transcribe-Diarize）
 python -m worker.main --server http://<host>:8000 --worker-key <key> [--once]
@@ -53,6 +53,7 @@ pending --claim--> processing --result--> refining --refine()--> ready
 - **refine 异步跑在后台线程**（`server/refine.py`）：worker POST result 后立即返回 `refining`，LLM 纪要在 `threading.Thread` 中执行、`mark_ready` 收尾（`server/app.py` 的 `_finish`）；说话人统计纯本地；LLM 纪要走 OpenAI 兼容接口（`MTD_LLM_*` 三项 env 全填才启用），失败只记 `llm_error` 不影响转写。LLM 请求 timeout 默认 300s（`refine.py::_llm_chat`，环境变量 `MTD_LLM_TIMEOUT` 可调）。
 - 搜索：`GET /api/tasks?search=` 在 db.list_tasks 做 SQLite LIKE（命中 original_filename / summary_json / speaker_names，即文件名+纪要+说话人；不搜转写原文——原文检索走 MCP 的 search_transcript）。
 - 越权防护：所有 `/api/tasks*` 端点都比对 `row["user_id"] != user["id"]` → 403。
+- **会议标题**（v1.5）：`tasks.display_name` 列（`_migrate` 轻量 ALTER）存用户自定义标题，空 = 沿用 `original_filename`；`PATCH /api/tasks/{id}/title` 改标题（空值清除），`task_to_json` 的 `filename` = display_name or original_filename，另返回 `original_filename`；列表/管理端搜索与 MCP `rename_task` 均同步。导出文件名与音频下载文件名也跟着标题走。
 - **说话人命名**（v1.1）：`tasks.speaker_names` 列存 `{"S01":"张帆"}` JSON（db.py `_migrate` 做轻量 ALTER 迁移）；`PATCH /api/tasks/{id}/speakers` 合并语义（空值清除，key 必须在 segments 中出现过）；`POST /api/tasks/{id}/refine` 重跑纪要（`mark_refining` 的状态守卫兼作重入锁），改名后由用户手动触发带真名重生成。
 - **会议问答**（v1.1）：`POST /api/tasks/{id}/ask` → `refine.answer_question()`——中文 2-gram 关键词选段（±1 邻居、12k 字符上限）+ LLM 答案带 [mm:ss] 引用；LLM 未配置/失败降级 `mode:"local"` 返回命中段落。
 - **MCP**（v1.1）：`server/mcp.py` 手写无状态 JSON-RPC（Streamable HTTP 子集，零新依赖）挂 `POST /mcp`；认证复用用户 Bearer token（数据范围=该用户）；7 工具见 `server/mcp.py::build_tools`。e2e 全链路在 test_e2e.py `[mcp]` 段。

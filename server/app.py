@@ -78,6 +78,11 @@ class SpeakerNamesBody(BaseModel):
     names: dict[str, str]
 
 
+class TaskTitleBody(BaseModel):
+    # 会议标题：提供即改名；空串清除自定义标题（回退到上传时的原始文件名）
+    title: str = ""
+
+
 class AskBody(BaseModel):
     question: str
 
@@ -175,7 +180,9 @@ def create_app() -> FastAPI:
         payload = {
             "id": row["id"],
             "status": row["status"],
-            "filename": row["original_filename"],
+            "filename": row.get("display_name") or row["original_filename"],
+            "display_name": row.get("display_name") or "",
+            "original_filename": row["original_filename"],
             "size_bytes": row["size_bytes"],
             "duration_sec": row["duration_sec"],
             "created_at": row["created_at"],
@@ -345,7 +352,9 @@ def create_app() -> FastAPI:
         path = storage.audio_path(row["id"], row["audio_ext"])
         if not path.exists():
             raise HTTPException(404, "Audio missing")
-        return FileResponse(path, media_type="application/octet-stream", filename=row["original_filename"])
+        # 改过标题的任务：下载文件名用「标题+原扩展名」，否则保持上传时的原始文件名
+        dl_name = (row["display_name"] + row["audio_ext"]) if row.get("display_name") else row["original_filename"]
+        return FileResponse(path, media_type="application/octet-stream", filename=dl_name)
 
     @app.patch("/api/tasks/{task_id}/speakers")
     def rename_speakers(task_id: int, body: SpeakerNamesBody, user: dict = Depends(current_user)):
@@ -368,6 +377,21 @@ def create_app() -> FastAPI:
         if not db.set_speaker_names(task_id, merged):
             raise HTTPException(404, "Task not found")
         return {"task_id": task_id, "speaker_names": merged}
+
+    @app.patch("/api/tasks/{task_id}/title")
+    def rename_task(task_id: int, body: TaskTitleBody, user: dict = Depends(current_user)):
+        """自定义会议标题（空串 = 清除标题，回退到上传时的原始文件名）。"""
+        row = task_or_404(task_id)
+        if row["user_id"] != user["id"]:
+            raise HTTPException(403, "Not your task")
+        name = body.title.strip()
+        if len(name) > 120:
+            raise HTTPException(400, "标题过长（最多 120 字）")
+        if not db.set_display_name(task_id, name):
+            raise HTTPException(404, "Task not found")
+        updated = db.get_task(task_id)
+        return {"task_id": task_id, "filename": updated["display_name"] or updated["original_filename"],
+                "display_name": updated["display_name"] or "", "original_filename": updated["original_filename"]}
 
     @app.post("/api/tasks/{task_id}/refine")
     def rerun_refine(task_id: int, user: dict = Depends(current_user)):
@@ -452,7 +476,7 @@ def create_app() -> FastAPI:
         names = json.loads(row["speaker_names"] or "{}")
         segments = json.loads(row["segments_json"] or "[]")
         payload = {
-            "filename": row["original_filename"],
+            "filename": row["display_name"] or row["original_filename"],
             "duration_sec": row["duration_sec"],
             "created_at": row["created_at"],
             "speaker_names": names,
@@ -566,7 +590,7 @@ def create_app() -> FastAPI:
         for r in db.list_all_tasks(status=PROCESSING, limit=1000):
             if (r["lease_until"] or "") > now_iso and r["claimed_by"]:
                 busy.setdefault(r["claimed_by"], []).append(
-                    {"id": r["id"], "filename": r["original_filename"], "owner": r["owner"], "lease_until": r["lease_until"]}
+                    {"id": r["id"], "filename": r["display_name"] or r["original_filename"], "owner": r["owner"], "lease_until": r["lease_until"]}
                 )
         out = []
         for w in db.list_workers():

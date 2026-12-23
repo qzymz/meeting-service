@@ -73,7 +73,7 @@ def build_tools(db) -> list[Tool]:
                 {
                     "id": r["id"],
                     "status": r["status"],
-                    "filename": r["original_filename"],
+                    "filename": r["display_name"] or r["original_filename"],
                     "duration_sec": r["duration_sec"],
                     "created_at": r["created_at"][:19].replace("T", " "),
                 }
@@ -87,7 +87,7 @@ def build_tools(db) -> list[Tool]:
         out = {
             "id": row["id"],
             "status": row["status"],
-            "filename": row["original_filename"],
+            "filename": row["display_name"] or row["original_filename"],
             "duration_sec": row["duration_sec"],
             "size_bytes": row["size_bytes"],
             "created_at": row["created_at"],
@@ -220,6 +220,21 @@ def build_tools(db) -> list[Tool]:
         threading.Thread(target=_finish, daemon=True, name=f"refine-mcp-{row['id']}").start()
         return json.dumps({"task_id": row["id"], "status": "refining"}, ensure_ascii=False)
 
+    def rename_task(user_id: int, args: dict) -> str:
+        row = _owned_task(db, user_id, int(args["task_id"]))
+        title = str(args.get("title", "")).strip()[:120]
+        db.set_display_name(row["id"], title)
+        updated = db.get_task(row["id"])
+        return json.dumps(
+            {
+                "task_id": row["id"],
+                "filename": updated["display_name"] or updated["original_filename"],
+                "display_name": updated["display_name"] or "",
+                "original_filename": updated["original_filename"],
+            },
+            ensure_ascii=False,
+        )
+
     def create_share_link(user_id: int, args: dict) -> str:
         from . import auth
 
@@ -326,6 +341,19 @@ def build_tools(db) -> list[Tool]:
                 "required": ["task_id"],
             },
             "handler": rerun_refine,
+        },
+        {
+            "name": "rename_task",
+            "description": "给会议改标题（如把「录音_2026-12-22-18-15-29.webm」改成「年终复盘会」）。空串清除自定义标题、恢复为上传时的原始文件名。任意状态都可改。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "task_id": {"type": "integer"},
+                    "title": {"type": "string", "description": "新标题（最多 120 字；空串 = 恢复原始文件名）"},
+                },
+                "required": ["task_id", "title"],
+            },
+            "handler": rename_task,
         },
         {
             "name": "create_share_link",

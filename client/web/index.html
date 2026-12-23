@@ -174,6 +174,9 @@
   .note { max-width:880px; margin:0 auto; }
   .note-head { display:flex; align-items:flex-start; gap:12px 14px; flex-wrap:wrap; }
   .note-title { font-size:22px; font-weight:680; line-height:1.35; letter-spacing:-.01em; word-break:break-word; flex:1 1 320px; min-width:0; }
+  .note-title .title-text { cursor:pointer; border-bottom:1px dashed transparent; border-radius:4px; transition:border-color .14s; }
+  .note-title .title-text:hover { border-bottom-color:var(--line-strong); }
+  .note-title input[type=text] { width:min(520px, 100%); height:34px; font-size:18px; font-weight:600; padding:0 8px; }
   .note-head .pill { margin-top:5px; height:24px; font-size:12px; }
   .note-actions { display:flex; gap:8px; flex-wrap:wrap; margin-top:2px; }
   .note-meta { color:var(--text-3); font-size:13px; margin:8px 0 22px; font-variant-numeric:tabular-nums; }
@@ -762,15 +765,57 @@ function renderStageProgress(t) {
   }
 }
 
+let editingTitle = false;   // 正在改会议标题时跳过轮询触发重渲染，避免输入框被销毁
+
+function renderTaskTitle(t) {
+  if (editingTitle) return;   // 文本框还开着：轮询刷新不能把它冲掉
+  $("taskTitle").innerHTML =
+    `#${t.id} <span class="title-text" id="taskTitleText" onclick="editTitle()" title="点击修改会议标题">${escapeHtml(t.filename)}</span>`;
+}
+
+window.editTitle = function () {
+  const t = window._currentTask;
+  if (!t || editingTitle) return;
+  const el = $("taskTitleText");
+  if (!el) return;
+  const current = t.filename || "";
+  editingTitle = true;
+  el.outerHTML = `<input type="text" id="taskTitleInput" value="${escapeHtml(current)}" maxlength="120" placeholder="输入会议标题（留空恢复原始文件名）">`;
+  const input = $("taskTitleInput");
+  input.focus(); input.select();
+  const finish = async (save) => {
+    if (!editingTitle) return;
+    editingTitle = false;
+    const val = input.value.trim();
+    if (!save || val === current) { renderTaskTitle(window._currentTask); return; }
+    try {
+      const r = await api(`/api/tasks/${t.id}/title`, {method: "PATCH", body: JSON.stringify({title: val})});
+      const cur = window._currentTask;
+      cur.filename = r.filename; cur.display_name = r.display_name; cur.original_filename = r.original_filename;
+      renderTaskTitle(cur);
+      if ($("btnAudio").getAttribute("href") && $("btnAudio").getAttribute("href") !== "#") $("btnAudio").setAttribute("download", r.filename || `task_${cur.id}`);
+      toast(val ? "标题已保存" : "已恢复原始文件名");
+      refreshList();
+    } catch (e) { alert("保存失败: " + e.message); renderTaskTitle(window._currentTask); }
+  };
+  input.onblur = () => finish(true);
+  input.onkeydown = (e) => {
+    if (e.key === "Enter") { e.preventDefault(); finish(true); }
+    if (e.key === "Escape") finish(false);
+  };
+};
+
 window.showTask = async function (id, silent) {
+  const prevTaskId = currentTaskId;
   currentTaskId = id;
   let t;
   try { t = await api(`/api/tasks/${id}`); } catch { return; }
+  if (id !== prevTaskId) editingTitle = false;
   if (!silent) renderTaskList();
   window._currentTask = t;
   $("emptyState").classList.add("hidden");
   $("detail").classList.remove("hidden");
-  $("taskTitle").textContent = `#${t.id} ${t.filename}`;
+  renderTaskTitle(t);
   const pill = $("taskStatus");
   pill.className = "pill " + t.status;
   pill.textContent = STATUS_LABEL[t.status] || t.status;
@@ -1064,16 +1109,21 @@ function toSrtTime(sec) {
   const ms = Math.round((sec % 1) * 1000), s = Math.floor(sec);
   return `${String(Math.floor(s / 3600)).padStart(2, "0")}:${String(Math.floor(s / 60) % 60).padStart(2, "0")}:${String(s % 60).padStart(2, "0")},${String(ms).padStart(3, "0")}`;
 }
+// 导出文件名跟随会议标题（`录音_xxx.webm` → `录音_xxx.srt`；非法文件名字符替换为 _）
+function exportBase(t, fallback) {
+  const name = String(t.filename || "").replace(/\.\w+$/, "").replace(/[\\/:*?"<>|]+/g, "_").trim();
+  return name || fallback;
+}
 $("btnSRT").onclick = () => {
   const t = window._currentTask; if (!t || !t.transcript) return;
   const names = t.speaker_names || {};
   const srt = t.transcript.segments.map((s, i) =>
     `${i + 1}\n${toSrtTime(s.start)} --> ${toSrtTime(s.end)}\n[${names[s.speaker] || s.speaker}] ${s.text}\n`).join("\n");
-  download(`task_${t.id}.srt`, srt, "text/plain;charset=utf-8");
+  download(`${exportBase(t, `task_${t.id}`)}.srt`, srt, "text/plain;charset=utf-8");
 };
 $("btnJSON").onclick = () => {
   const t = window._currentTask; if (!t) return;
-  download(`task_${t.id}.json`, JSON.stringify(t, null, 2), "application/json");
+  download(`${exportBase(t, `task_${t.id}`)}.json`, JSON.stringify(t, null, 2), "application/json");
 };
 
 // ------------------------------------------------------------------- share

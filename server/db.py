@@ -42,7 +42,8 @@ CREATE TABLE IF NOT EXISTS tasks (
     summary_json TEXT,
     speaker_names TEXT,
     error TEXT,
-    progress_json TEXT
+    progress_json TEXT,
+    display_name TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status, created_at);
@@ -76,7 +77,7 @@ FAILED = "failed"
 TASK_COLUMNS = (
     "id, user_id, status, original_filename, audio_ext, size_bytes, duration_sec, "
     "created_at, updated_at, claimed_by, lease_until, attempts, transcript_text, "
-    "segments_json, worker_meta, summary_json, speaker_names, error, progress_json"
+    "segments_json, worker_meta, summary_json, speaker_names, error, progress_json, display_name"
 )
 
 
@@ -108,6 +109,9 @@ class Database:
         # 转写进度（v1.4）：worker 每完成一个分块上报一次，前端进度条读取
         if "progress_json" not in cols:
             self._conn.execute("ALTER TABLE tasks ADD COLUMN progress_json TEXT")
+        # 会议标题（v1.5）：用户自定义显示名，空 = 沿用上传时的 original_filename
+        if "display_name" not in cols:
+            self._conn.execute("ALTER TABLE tasks ADD COLUMN display_name TEXT")
         # 管理界面（v1.2）：角色 + 管理员会话有效期 + 管理员禁用开关
         ucols = {r[1] for r in self._conn.execute("PRAGMA table_info(users)")}
         if "role" not in ucols:
@@ -183,9 +187,9 @@ class Database:
                 like = f"%{search}%"
                 rows = self._conn.execute(
                     f"SELECT {TASK_COLUMNS} FROM tasks WHERE user_id = ?"
-                    " AND (original_filename LIKE ? OR summary_json LIKE ? OR speaker_names LIKE ?)"
+                    " AND (original_filename LIKE ? OR display_name LIKE ? OR summary_json LIKE ? OR speaker_names LIKE ?)"
                     " ORDER BY id DESC LIMIT ?",
-                    (user_id, like, like, like, limit),
+                    (user_id, like, like, like, like, limit),
                 ).fetchall()
             else:
                 rows = self._conn.execute(
@@ -343,6 +347,16 @@ class Database:
             )
             return cur.rowcount > 0
 
+    def set_display_name(self, task_id: int, display_name: str | None) -> bool:
+        """Custom meeting title. ``None``/empty clears it (falls back to the
+        uploaded original_filename)."""
+        with self._lock, self._conn:
+            cur = self._conn.execute(
+                "UPDATE tasks SET display_name = ?, updated_at = ? WHERE id = ?",
+                (display_name or None, utcnow(), task_id),
+            )
+            return cur.rowcount > 0
+
     def mark_failed(self, task_id: int, error: str, from_statuses: tuple[str, ...] = (PENDING, PROCESSING)) -> bool:
         with self._lock, self._conn:
             cur = self._conn.execute(
@@ -400,8 +414,8 @@ class Database:
             params.append(status)
         if search:
             like = f"%{search}%"
-            clauses.append("(t.original_filename LIKE ? OR t.summary_json LIKE ? OR t.speaker_names LIKE ? OR u.username LIKE ?)")
-            params += [like] * 4
+            clauses.append("(t.original_filename LIKE ? OR t.display_name LIKE ? OR t.summary_json LIKE ? OR t.speaker_names LIKE ? OR u.username LIKE ?)")
+            params += [like] * 5
         where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
         cols = ", ".join(f"t.{c}" for c in TASK_COLUMNS.split(", "))   # 全部限定：users 表也有 created_at
         with self._lock:
