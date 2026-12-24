@@ -145,7 +145,8 @@ curl -sS -X POST "$MTDS_URL/api/tasks/N/ask" \
 
 ### 4.5 给会议改标题
 
-录音文件名（如 `录音_2026-12-22-18-15-29.webm`）可以直接改成有意义的标题（任意状态可改，最多 120 字；空串恢复原始文件名）：
+AI 纪要生成成功时，系统会自动生成 `YYYY-MM-DD 会议主题` 格式的标题。
+如果标题是原始文件名（如 `录音_2026-12-22-18-15-29.webm`），也可以手动改成有意义的标题（任意状态可改，最多 120 字；空串恢复原始文件名；手动改名后会锁定，后续重跑纪要不再覆盖）：
 
 ```bash
 curl -sS -X PATCH "$MTDS_URL/api/tasks/N/title"   -H "Authorization: Bearer $MTDS_TOKEN" -H "Content-Type: application/json"   -d '{"title": "年终复盘会"}'

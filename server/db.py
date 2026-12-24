@@ -43,7 +43,8 @@ CREATE TABLE IF NOT EXISTS tasks (
     speaker_names TEXT,
     error TEXT,
     progress_json TEXT,
-    display_name TEXT
+    display_name TEXT,
+    auto_title INTEGER NOT NULL DEFAULT 1
 );
 
 CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status, created_at);
@@ -86,6 +87,17 @@ def utcnow() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def _local_date(iso_text: str) -> str:
+    """Render a stored UTC timestamp as the China-local calendar date (YYYY-MM-DD)."""
+    try:
+        dt = datetime.fromisoformat(iso_text)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone(timedelta(hours=8))).strftime("%Y-%m-%d")
+    except (TypeError, ValueError):
+        return (iso_text or "")[:10]
+
+
 class Database:
     """Thread-safe wrapper around a single SQLite connection (WAL mode)."""
 
@@ -112,6 +124,15 @@ class Database:
         # 会议标题（v1.5）：用户自定义显示名，空 = 沿用上传时的 original_filename
         if "display_name" not in cols:
             self._conn.execute("ALTER TABLE tasks ADD COLUMN display_name TEXT")
+        # 自动标题开关（v1.6）：1 = 尚未手动改名，纪要实现后可由 LLM 自动更新标题
+        if "auto_title" not in cols:
+            self._conn.execute(
+                "ALTER TABLE tasks ADD COLUMN auto_title INTEGER NOT NULL DEFAULT 1"
+            )
+            # 迁移前已有的自定义标题都是用户手改的，不能被后续重跑纪要覆盖
+            self._conn.execute(
+                "UPDATE tasks SET auto_title = 0 WHERE display_name IS NOT NULL AND display_name != ''"
+            )
         # 管理界面（v1.2）：角色 + 管理员会话有效期 + 管理员禁用开关
         ucols = {r[1] for r in self._conn.execute("PRAGMA table_info(users)")}
         if "role" not in ucols:
@@ -320,11 +341,24 @@ class Database:
             return cur.rowcount > 0
 
     def mark_ready(self, task_id: int, summary: dict) -> None:
+        auto_title = str(summary.get("auto_title") or "").strip()
+        stored = {k: v for k, v in summary.items() if k not in ("auto_title", "title_error")}
         with self._lock, self._conn:
             self._conn.execute(
                 "UPDATE tasks SET status = ?, summary_json = ?, error = NULL, updated_at = ? WHERE id = ?",
-                (READY, json_dumps(summary), utcnow(), task_id),
+                (READY, json_dumps(stored), utcnow(), task_id),
             )
+            if auto_title:
+                # 只在用户没有手动改名时写入/刷新自动标题：YYYY-MM-DD + 内容
+                row = self._conn.execute(
+                    "SELECT created_at FROM tasks WHERE id = ?", (task_id,)
+                ).fetchone()
+                date = _local_date(row["created_at"]) if row else ""
+                title = f"{date} {auto_title}".strip()[:120]
+                self._conn.execute(
+                    "UPDATE tasks SET display_name = ? WHERE id = ? AND auto_title = 1",
+                    (title, task_id),
+                )
 
     def mark_refining(self, task_id: int) -> bool:
         """Flip a ready task back to refining (re-run of LLM minutes).
@@ -348,11 +382,12 @@ class Database:
             return cur.rowcount > 0
 
     def set_display_name(self, task_id: int, display_name: str | None) -> bool:
-        """Custom meeting title. ``None``/empty clears it (falls back to the
-        uploaded original_filename)."""
+        """Manually set the meeting title. ``None``/empty clears it (falls back
+        to the uploaded original_filename). Manual edits disable future
+        automatic title updates for this task."""
         with self._lock, self._conn:
             cur = self._conn.execute(
-                "UPDATE tasks SET display_name = ?, updated_at = ? WHERE id = ?",
+                "UPDATE tasks SET display_name = ?, auto_title = 0, updated_at = ? WHERE id = ?",
                 (display_name or None, utcnow(), task_id),
             )
             return cur.rowcount > 0

@@ -26,6 +26,12 @@ QA_PROMPT = (
     "转写片段：\n\n{payload}\n\n用户的问题：{question}"
 )
 
+TITLE_PROMPT = (
+    "请根据下面这份会议纪要，为这场会议生成一个简洁的中文标题。"
+    "只输出标题内容本身，不超过 24 个字；不要包含日期（日期由系统自动添加），"
+    "不要引号、句号、Markdown 或解释。标题应准确概括会议主题。\n\n会议纪要：\n\n"
+)
+
 DEFAULT_MAX_CHARS = 24000
 QA_MAX_PAYLOAD_CHARS = 12000
 
@@ -95,7 +101,7 @@ def llm_configured() -> bool:
     )
 
 
-def _llm_chat(prompt: str, max_tokens_default: str = "131072") -> str:
+def _llm_chat(prompt: str, max_tokens_default: str = "131072", timeout: int | None = None) -> str:
     import requests
 
     base_url = os.environ.get("MTD_LLM_BASE_URL", "").strip()
@@ -114,7 +120,7 @@ def _llm_chat(prompt: str, max_tokens_default: str = "131072") -> str:
             # ceiling probed on q-api: max_tokens valid range is [1,131072] (glm-5.3-flash 128K max output)
             "max_tokens": int(os.environ.get("MTD_LLM_MAX_TOKENS", max_tokens_default)),
         },
-        timeout=int(os.environ.get("MTD_LLM_TIMEOUT", "300")),
+        timeout=timeout if timeout is not None else int(os.environ.get("MTD_LLM_TIMEOUT", "300")),
     )
     resp.raise_for_status()
     content = (resp.json()["choices"][0]["message"].get("content") or "").strip()
@@ -125,6 +131,17 @@ def _llm_chat(prompt: str, max_tokens_default: str = "131072") -> str:
 
 def _llm_summary(text: str) -> str:
     return _llm_chat(SUMMARY_PROMPT + text)
+
+
+def _llm_title(summary_text: str) -> str:
+    """Generate a short meeting title from the minutes; sanitize defensively."""
+    title = _llm_chat(TITLE_PROMPT + summary_text).strip()
+    title = title.splitlines()[0].strip() if title else ""
+    title = re.sub(r"[*_`#]+", "", title)
+    title = re.sub(r"^(?:会议)?标题\s*[:：]\s*", "", title)
+    title = title.strip().strip("\"'“”‘’ ")
+    title = re.sub(r"[。.!！?？]+$", "", title).strip()
+    return title[:60]
 
 
 # ------------------------------------------------------------------ Q&A
@@ -230,14 +247,20 @@ def refine(
         "stats": speaker_stats(segments, speaker_names),
         "summary_text": None,
         "llm_model": None,
+        "auto_title": None,
     }
     if transcript_text.strip():
         payload_text = apply_speaker_names(transcript_text, speaker_names)
         if llm_configured():
             try:
                 max_chars = int(os.environ.get("MTD_LLM_MAX_CHARS", str(DEFAULT_MAX_CHARS)))
-                summary["summary_text"] = _llm_summary(_truncate(payload_text, max_chars))
+                payload = _truncate(payload_text, max_chars)
+                summary["summary_text"] = _llm_summary(payload)
                 summary["llm_model"] = os.environ["MTD_LLM_MODEL"]
+                try:
+                    summary["auto_title"] = _llm_title(summary["summary_text"])
+                except Exception as exc:  # title generation is best-effort
+                    summary["title_error"] = str(exc)
             except Exception as exc:  # LLM is best-effort; transcript stays available
                 summary["llm_error"] = str(exc)
     return summary

@@ -41,7 +41,8 @@ SERVER = None
 PASSED = 0
 MOCK_LLM_PORT = 8911
 MOCK_SUMMARY = "MOCK_MINUTES_OK: 会议要点已生成。"
-mock_llm_state = {"last_prompt": ""}
+MOCK_TITLE = "MOCK 自动会议标题"
+mock_llm_state = {"last_prompt": "", "requests": []}
 
 
 class _MockLLMHandler(BaseHTTPRequestHandler):
@@ -52,10 +53,25 @@ class _MockLLMHandler(BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(length) or b"{}")
         prompt = body.get("messages", [{}])[0].get("content", "")
         mock_llm_state["last_prompt"] = prompt
+        mock_llm_state["requests"].append(prompt)
         if "SLOWLLM" in prompt:
             time.sleep(1.5)  # keep a refine run in flight long enough to test the reentry lock
+        if "生成一个简洁的中文标题" in prompt:
+            if "TITLEFAIL" in prompt:
+                payload = json.dumps(
+                    {"error": {"message": "title backend unavailable"}}
+                ).encode("utf-8")
+                self.send_response(503)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+                return
+            content = MOCK_TITLE
+        else:
+            content = MOCK_SUMMARY
         payload = json.dumps(
-            {"choices": [{"message": {"content": MOCK_SUMMARY}}]}
+            {"choices": [{"message": {"content": content}}]}
         ).encode("utf-8")
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
@@ -363,8 +379,15 @@ def run_tests():
     check("speaker stats", stats["speaker_count"] == 2 and stats["speech_sec"] == 2.3, json.dumps(stats))
     check("llm summary generated", r["summary"]["summary_text"] == MOCK_SUMMARY, str(r["summary"])[:200])
     check("llm model recorded", r["summary"]["llm_model"] == "mock-model")
-    check("llm prompt carried transcript", "大家好，我们开始会议" in mock_llm_state["last_prompt"])
-    check("llm prompt structured", "会议纪要" in mock_llm_state["last_prompt"])
+    check("llm prompt carried transcript", any("大家好，我们开始会议" in p for p in mock_llm_state["requests"]),
+          str(mock_llm_state["requests"])[:200])
+    check("llm prompt structured", any("会议纪要" in p for p in mock_llm_state["requests"]))
+    check("auto title from ai minutes",
+          r["filename"].startswith("20") and r["filename"][4:5] == "-" and r["filename"].endswith(" " + MOCK_TITLE)
+          and r["display_name"] == r["filename"] and r["original_filename"] == "meeting.wav",
+          json.dumps({k: r.get(k) for k in ("filename", "display_name", "original_filename")}, ensure_ascii=False))
+    check("title prompt uses generated minutes", any("生成一个简洁的中文标题" in p and MOCK_SUMMARY in p for p in mock_llm_state["requests"]),
+          str(mock_llm_state["requests"])[-2:][:200])
 
     # audio playback for owner
     r = requests.get(f"{BASE}/api/tasks/{task_id}/audio", headers=AUTH)
@@ -528,8 +551,9 @@ def run_tests():
     check("concurrent refine rejected", r.status_code == 409, f"got {r.status_code}: {r.text[:200]} mid={mid_status} err={mid_err}")
     r = wait_ready(task5, AUTH)
     check("task ready after rerun", r["status"] == "ready", r["status"])
-    check("rerun prompt used real names", "张帆" in mock_llm_state["last_prompt"], mock_llm_state["last_prompt"][:120])
+    check("rerun prompt used real names", any("张帆" in p for p in mock_llm_state["requests"]), str(mock_llm_state["requests"][-2:])[:120])
     check("stats carry names", r["summary"]["stats"]["speakers"][0].get("name") == "张帆")
+    check("manual title preserved on refine rerun", r["display_name"] == "预算会" and r["filename"] == "预算会", json.dumps(r)[:200])
 
     print("[ask]")
     r = requests.post(f"{BASE}/api/tasks/{task5}/ask", headers=AUTH, json={"question": "预算是多少？"})
