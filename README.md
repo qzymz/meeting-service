@@ -132,7 +132,7 @@ python test_split.py        # 切片/说话人对齐单元测试（仅需 numpy�
 启动真实服务器子进程 + 假 worker，覆盖 174 项检查：注册登录、OAAS 账号委托、上传鉴权、
 原子认领、音频下载一致性、结果入库、说话人统计与改名、会议问答、内容搜索、MCP 协议、
 管理控制台（角色判定、worker 注册表与忙碌推导、跨用户读写、禁用即全端 401、管理员会话过期）、
-会议标题（`display_name`：AI 纪要成功后自动生成「日期 + 主题」标题；手动改名后不再被覆盖；空串回退原始文件名；旧接口兼容）、准实时录音（分块上传/worker 优先领取/滚动阶段摘要/结束后合并音频入正式队列）、
+会议标题（`display_name`：AI 纪要成功后自动生成「日期 + 主题」标题；手动改名后不再被覆盖；空串回退原始文件名；旧接口兼容）、准实时录音（分块上传/worker 优先领取/会议中持续追加转写、结束直接合并转写生成正式纪要）、
 分享链接（公开只读面、撤销即 404、token 与用户凭证隔离）、
 越权访问拒绝、租约超时回收、失败上报。
 
@@ -153,11 +153,10 @@ python test_split.py        # 切片/说话人对齐单元测试（仅需 numpy�
 | `MTD_LLM_TIMEOUT` | `300` | LLM 请求超时（秒）。长转写 + 思考型模型实测约 3 分钟；超时记 `llm_error`，可 POST refine 重试 |
 | `MTD_AUTH_PROXY_URL` | 空 | 账号委托端点（如 OAAS `https://www.oaas.tech/__api/auth_login_apikey`）。空 = 自有账号体系（开放注册）；填了 = 账密交平台校验、注册关闭（`/api/health` 的 `registration_open` 随之为 `false`），登录后发本服务自己的长期 token |
 | `MTD_ADMIN_USERS` | 空 | **独立账号模式**下的管理员名单（逗号分隔用户名）。委托模式忽略此项——角色以平台 `user.role` 为准。管理员权限自登录起 24h 有效 |
-| `MTD_LIVE_FIRST_SUMMARY_SECONDS` | `60` | 实时录音首次滚动阶段摘要延迟（秒） |
-| `MTD_LIVE_SUMMARY_INTERVAL_SECONDS` | `300` | 实时录音阶段摘要刷新间隔（秒） |
+| `MTD_LIVE_FINALIZE_WAIT_SECONDS` | `45` | 停止录音后等待最后分块转写完成的最长时间（秒） |
+| `MTD_LIVE_CLEANUP_SECONDS` | `3600` | 停止后的实时会话/分块保留清理时间 |
 | `MTD_LIVE_CHUNK_MAX_MB` | `20` | 单个实时音频分块上限 |
 | `MTD_LIVE_MAX_SECONDS` | `14400` | 实时录音软上限（4 小时，可按需调整） |
-| `MTD_LIVE_CLEANUP_SECONDS` | `3600` | 停止后的实时会话/分块保留清理时间 |
 
 LLM 三项全填才生成 AI 纪要；精炼在服务端**后台异步**执行（worker 上报即返回，
 任务状态短暂停留在「整理纪要中」），LLM 失败不影响转写结果返回。已完成的旧任务

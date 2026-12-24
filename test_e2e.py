@@ -69,8 +69,6 @@ class _MockLLMHandler(BaseHTTPRequestHandler):
                 self.wfile.write(payload)
                 return
             content = MOCK_TITLE
-        elif "阶段性会议纪要" in prompt:
-            content = MOCK_LIVE_SUMMARY
         else:
             content = MOCK_SUMMARY
         payload = json.dumps(
@@ -122,8 +120,7 @@ def start_server():
         MTD_LLM_API_KEY="mock-key",
         MTD_LLM_MODEL="mock-model",
         MTD_ADMIN_USERS="admin1",   # 独立账号模式的管理员名单
-        MTD_LIVE_FIRST_SUMMARY_SECONDS="1",
-        MTD_LIVE_SUMMARY_INTERVAL_SECONDS="1",
+        MTD_LIVE_FINALIZE_WAIT_SECONDS="2",
     )
     SERVER = subprocess.Popen(
         [
@@ -599,25 +596,22 @@ def run_tests():
     r = requests.get(f"{BASE}/api/live/sessions/{live_id}", headers=AUTH).json()
     check("live transcript appended", len(r["segments"]) == 1 and r["segments"][0]["text"] == "这是实时转写第一段。", json.dumps(r["segments"])[:200])
     check("live chunk count", r["chunk_count"] == 1 and r["chunks"][0]["status"] == "done", json.dumps(r.get("chunks"))[:160])
-    # 滚动摘要：配置为 1 秒首刷，等待后台队列写入
-    deadline = time.time() + 6
-    live_summary = None
-    while time.time() < deadline:
-        live_summary = requests.get(f"{BASE}/api/live/sessions/{live_id}", headers=AUTH).json()["summary"]
-        if live_summary.get("text"):
-            break
-        time.sleep(0.3)
-    check("live rolling summary generated", live_summary and MOCK_LIVE_SUMMARY in (live_summary.get("text") or ""),
-          json.dumps(live_summary, ensure_ascii=False)[:240])
-    check("live summary version tracked", live_summary.get("version", 0) >= 1 and live_summary.get("through_chunk") == 1)
+    check("live session has no intermediate summary", "summary" not in r, str(sorted(r.keys())))
+    r = requests.post(f"{BASE}/api/live/sessions/{live_id}/stop", headers=AUTH, json={})
+    check("live session stop requested", r.status_code == 200 and r.json()["status"] == "stopping", r.text[:120])
     r = requests.post(f"{BASE}/api/live/sessions/{live_id}/finalize", headers=AUTH)
     check("live session finalize creates task", r.status_code == 200 and r.json().get("task_id"), r.text[:160])
     final_task_id = r.json()["task_id"]
     r = requests.get(f"{BASE}/api/live/sessions/{live_id}", headers=AUTH).json()
     check("live session stopped after finalize", r["status"] == "stopped" and r["final_task_id"] == final_task_id,
           json.dumps({k: r.get(k) for k in ("status", "final_task_id")}))
-    r = requests.get(f"{BASE}/api/tasks/{final_task_id}", headers=AUTH).json()
-    check("final task queued from live chunks", r["status"] == "pending" and r["duration_sec"] and r["duration_sec"] >= 1.5,
+    r = wait_ready(final_task_id, AUTH, timeout_s=8)
+    check("final task ready from live transcript", r["status"] == "ready" and r["summary"]["summary_text"] == MOCK_SUMMARY,
+          json.dumps(r)[:240])
+    check("final task keeps live transcript without worker re-transcription",
+          r["transcript"]["segments"][0]["text"] == "这是实时转写第一段。",
+          json.dumps(r.get("transcript"))[:200])
+    check("final task has merged audio", r["duration_sec"] and r["duration_sec"] >= 1.5 and r["size_bytes"] > 0,
           json.dumps({k: r.get(k) for k in ("status", "duration_sec", "size_bytes")}))
     r = requests.post(
         f"{BASE}/api/live/sessions/{live_id}/chunks",
@@ -712,8 +706,8 @@ def run_tests():
     # -- search: 纪要关键词 / 说话人 / 文件名 ----------------------------
     print("[search]")
     r = requests.get(f"{BASE}/api/tasks", params={"search": "MOCK_MINUTES_OK"}, headers=AUTH).json()
-    check("minutes keyword hits summarized tasks", [t["id"] for t in r["tasks"]] == [task5],
-          str([t["id"] for t in r["tasks"]]))   # task1/task2 已被 bulk delete，仅 task5 带纪要
+    check("minutes keyword hits summarized tasks", task5 in [t["id"] for t in r["tasks"]],
+          str([t["id"] for t in r["tasks"]]))   # task1/task2 已被 bulk delete；实时任务也可能带同一 mock 纪要
     r = requests.get(f"{BASE}/api/tasks", params={"search": "李雷"}, headers=AUTH).json()
     check("transcript-only word does not match", r["tasks"] == [])   # 李雷只在转写原文，不在纪要/说话人——验证搜索边界
     r = requests.get(f"{BASE}/api/tasks", params={"search": "张帆"}, headers=AUTH).json()

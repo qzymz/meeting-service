@@ -18,13 +18,7 @@ from pydantic import BaseModel
 from . import auth
 from .db import Database, FAILED, PENDING, PROCESSING, READY, REFINING, utcnow
 from .mcp import register_mcp
-from .refine import (
-    _llm_live_summary,
-    answer_question,
-    llm_configured,
-    refine,
-    speaker_stats,
-)
+from .refine import answer_question, llm_configured, refine, speaker_stats
 from .storage import ALLOWED_AUDIO_EXTS, Storage
 
 LOGGER = logging.getLogger("meeting-service")
@@ -56,14 +50,11 @@ class Settings:
         self.admin_users = {
             u.strip() for u in os.environ.get("MTD_ADMIN_USERS", "").split(",") if u.strip()
         }
-        # 实时录音/滚动摘要（v2.0）
-        self.live_first_summary_seconds = int(os.environ.get("MTD_LIVE_FIRST_SUMMARY_SECONDS", "60"))
-        self.live_summary_interval_seconds = int(
-            os.environ.get("MTD_LIVE_SUMMARY_INTERVAL_SECONDS", "300")
-        )
+        # 实时录音（v2.0）：分块上传与清理；会议过程中只做转写，结束才生成正式纪要
         self.live_chunk_max_bytes = int(os.environ.get("MTD_LIVE_CHUNK_MAX_MB", "20")) * 1024 * 1024
         self.live_max_seconds = int(os.environ.get("MTD_LIVE_MAX_SECONDS", "14400"))
         self.live_cleanup_seconds = int(os.environ.get("MTD_LIVE_CLEANUP_SECONDS", "3600"))
+        self.live_finalize_wait_seconds = int(os.environ.get("MTD_LIVE_FINALIZE_WAIT_SECONDS", "45"))
 
 
 class RegisterBody(BaseModel):
@@ -549,16 +540,6 @@ def create_app() -> FastAPI:
             "chunk_count": row["chunk_count"],
             "audio_bytes": row["audio_bytes"],
             "transcript_version": row["transcript_version"],
-            "summary": {
-                "text": row["summary_text"],
-                "version": row["summary_version"],
-                "through_chunk": row["summary_through_chunk"],
-                "updated_at": row["summary_updated_at"],
-                "error": row["summary_error"],
-                "model": row["summary_model"],
-                "next_at": row["summary_next_at"],
-                "in_progress": bool(row["summary_in_progress"]),
-            },
             "chunks": [
                 {
                     "seq": c["seq"],
@@ -582,22 +563,13 @@ def create_app() -> FastAPI:
             "final_task_id": row["final_task_id"],
         }
 
-    def _next_live_summary_at(session: dict) -> str:
-        base = datetime.now(timezone.utc)
-        if session.get("summary_version", 0) == 0:
-            delay = settings.live_first_summary_seconds
-        else:
-            delay = settings.live_summary_interval_seconds
-        return (base + timedelta(seconds=max(1, delay))).isoformat()
-
     @app.post("/api/live/sessions")
     def create_live_session(body: LiveSessionBody, user: dict = Depends(current_user)):
         filename = body.filename.strip()
         if not filename:
             raise HTTPException(400, "Empty filename")
-        first_at = (datetime.now(timezone.utc) + timedelta(seconds=settings.live_first_summary_seconds)).isoformat()
-        session_id = db.create_live_session(user["id"], filename, first_at)
-        return {"session_id": session_id, "status": "recording", "next_summary_at": first_at}
+        session_id = db.create_live_session(user["id"], filename)
+        return {"session_id": session_id, "status": "recording"}
 
     @app.get("/api/live/sessions/{session_id}")
     def get_live_session(session_id: int, user: dict = Depends(current_user)):
@@ -639,20 +611,39 @@ def create_app() -> FastAPI:
     @app.post("/api/live/sessions/{session_id}/stop")
     def stop_live_session(session_id: int, body: LiveStopBody, user: dict = Depends(current_user)):
         row = _live_or_404(session_id, user)
-        if row["status"] == "stopped":
-            return {"session_id": session_id, "status": "stopped", "final_task_id": row["final_task_id"]}
-        db.stop_live_session(session_id, body.final_task_id)
-        return {"session_id": session_id, "status": "stopped", "final_task_id": body.final_task_id}
+        if row["status"] in ("stopped", "stopping"):
+            return {"session_id": session_id, "status": row["status"], "final_task_id": row["final_task_id"]}
+        db.stop_live_session(session_id, body.final_task_id, status="stopping")
+        return {"session_id": session_id, "status": "stopping", "final_task_id": body.final_task_id}
 
     @app.post("/api/live/sessions/{session_id}/finalize")
     def finalize_live_session(session_id: int, user: dict = Depends(current_user)):
-        """Merge uploaded 16k WAV chunks into one task and enter the normal
-        pending -> processing -> refining -> ready pipeline."""
+        """Stop recording, wait briefly for already-uploaded chunks to finish
+        transcribing, then combine those segments directly into a task and run
+        LLM minutes. No second audio transcription is performed."""
         row = _live_or_404(session_id, user)
         if row["status"] == "stopped" and row["final_task_id"]:
             return {"session_id": session_id, "task_id": row["final_task_id"]}
-        db.stop_live_session(session_id)
+        if row["status"] == "recording":
+            db.stop_live_session(session_id)
+        deadline = time.time() + max(0, settings.live_finalize_wait_seconds)
+        while time.time() < deadline:
+            chunks_now = db.get_live_chunks(session_id)
+            if not any(c["status"] in ("pending", "processing") for c in chunks_now):
+                break
+            time.sleep(0.25)
         chunks = [c for c in db.get_live_chunks(session_id) if c["status"] != "cancelled"]
+        segments = [
+            {
+                "start": s["start_sec"],
+                "end": s["end_sec"],
+                "speaker": s["speaker"],
+                "text": s["text"],
+            }
+            for s in db.get_live_segments_range(session_id)
+        ]
+        if not segments:
+            raise HTTPException(400, "没有可用的实时转写结果")
         filename = row["original_filename"]
         if not filename.lower().endswith(".wav"):
             filename = Path(filename).stem + ".wav"
@@ -663,9 +654,23 @@ def create_app() -> FastAPI:
             db.delete_task(task_id, user["id"])
             raise HTTPException(400, "没有可合并的录音分块")
         size = dest.stat().st_size
-        db.finish_preparing_task(task_id, size, duration)
+        transcript_text = "\n".join(
+            f"[{s['speaker']}] {s['text']}" for s in segments if s["text"].strip()
+        )
+        if not db.set_task_transcript_refining(task_id, transcript_text, segments, duration, size):
+            db.delete_task(task_id, user["id"])
+            raise HTTPException(409, "直播任务状态已变化，无法提交")
         db.set_live_final_task(session_id, task_id)
-        return {"session_id": session_id, "task_id": task_id, "duration_sec": duration}
+
+        def _finish():
+            try:
+                summary = refine(transcript_text, segments, {})
+            except Exception as exc:
+                summary = {"stats": None, "summary_text": None, "llm_model": None, "llm_error": str(exc)}
+            db.mark_ready(task_id, summary)
+
+        threading.Thread(target=_finish, daemon=True, name=f"live-refine-{task_id}").start()
+        return {"session_id": session_id, "task_id": task_id, "duration_sec": duration, "status": "refining"}
 
     @app.delete("/api/live/sessions/{session_id}")
     def delete_live_session(session_id: int, user: dict = Depends(current_user)):
@@ -721,61 +726,6 @@ def create_app() -> FastAPI:
             raise HTTPException(409, "Live chunk is not processing")
         return {"ok": True}
 
-    def _live_summary_loop() -> None:
-        """One background thread = the rolling-summary queue. It waits for the
-        per-session checkpoint, calls the LLM with previous summary + new
-        transcript, and discards stale versions after a session ended."""
-        while True:
-            try:
-                session = db.claim_due_live_summary()
-                if session is None:
-                    time.sleep(0.5)
-                    continue
-                session_id = session["id"]
-                through = db.latest_live_chunk_seq(session_id)
-                if through <= session["summary_through_chunk"] or not llm_configured():
-                    retry = min(10, max(1, settings.live_summary_interval_seconds))
-                    nxt = (datetime.now(timezone.utc) + timedelta(seconds=retry)).isoformat()
-                    db.finish_live_summary(
-                        session_id, version=session["summary_version"], through_chunk=through,
-                        next_at=nxt, clear_error=False,
-                    )
-                    continue
-                new_segments = [
-                    dict(r) for r in db.get_live_segments_range(
-                        session_id, after_chunk_seq=session["summary_through_chunk"]
-                    )
-                ]
-                if not new_segments:
-                    retry = min(10, max(1, settings.live_summary_interval_seconds))
-                    nxt = (datetime.now(timezone.utc) + timedelta(seconds=retry)).isoformat()
-                    db.finish_live_summary(
-                        session_id, version=session["summary_version"], through_chunk=through,
-                        next_at=nxt, clear_error=False,
-                    )
-                    continue
-                version = int(session["transcript_version"] or 0)
-                try:
-                    summary_text = _llm_live_summary(new_segments, session["summary_text"])
-                    nxt = (datetime.now(timezone.utc) + timedelta(seconds=max(1, settings.live_summary_interval_seconds))).isoformat()
-                    latest = db.get_live_session(session_id)
-                    if latest is None or latest["status"] != "recording":
-                        continue
-                    db.finish_live_summary(
-                        session_id, version=version, through_chunk=through,
-                        next_at=nxt, summary_text=summary_text,
-                        model=os.environ.get("MTD_LLM_MODEL"),
-                    )
-                except Exception as exc:
-                    nxt = (datetime.now(timezone.utc) + timedelta(seconds=max(1, settings.live_summary_interval_seconds))).isoformat()
-                    db.finish_live_summary(
-                        session_id, version=session["summary_version"], through_chunk=through,
-                        next_at=nxt, error=str(exc),
-                    )
-            except Exception:
-                LOGGER.exception("live summary loop failed")
-                time.sleep(2)
-
     def _live_cleanup_loop() -> None:
         while True:
             try:
@@ -791,7 +741,6 @@ def create_app() -> FastAPI:
             except Exception:
                 LOGGER.exception("live cleanup loop failed")
 
-    threading.Thread(target=_live_summary_loop, daemon=True, name="live-summary-queue").start()
     threading.Thread(target=_live_cleanup_loop, daemon=True, name="live-cleanup").start()
 
     # ----------------------------------------------------------- worker API

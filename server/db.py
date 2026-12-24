@@ -261,6 +261,27 @@ class Database:
             )
             return cur.rowcount > 0
 
+    def set_task_transcript_refining(
+        self,
+        task_id: int,
+        transcript_text: str,
+        segments: list[dict],
+        duration_sec: float | None = None,
+        size_bytes: int | None = None,
+    ) -> bool:
+        """Attach already-produced live transcript to a task and go straight to
+        LLM refinement atomically (no second audio transcription by a worker)."""
+        with self._lock, self._conn:
+            cur = self._conn.execute(
+                "UPDATE tasks SET status = ?, transcript_text = ?, segments_json = ?,"
+                " duration_sec = COALESCE(?, duration_sec),"
+                " size_bytes = COALESCE(?, size_bytes), updated_at = ?"
+                " WHERE id = ? AND status = ?",
+                (REFINING, transcript_text, json_dumps(segments), duration_sec,
+                 size_bytes, utcnow(), task_id, PREPARING),
+            )
+            return cur.rowcount > 0
+
     def get_task(self, task_id: int) -> sqlite3.Row | None:
         with self._lock:
             return self._conn.execute(
@@ -617,14 +638,13 @@ class Database:
         self,
         user_id: int,
         original_filename: str,
-        next_summary_at: str,
     ) -> int:
         now = utcnow()
         with self._lock, self._conn:
             cur = self._conn.execute(
                 "INSERT INTO live_sessions (user_id, status, original_filename, created_at,"
-                " updated_at, started_at, summary_next_at) VALUES (?, 'recording', ?, ?, ?, ?, ?)",
-                (user_id, original_filename, now, now, now, next_summary_at),
+                " updated_at, started_at) VALUES (?, 'recording', ?, ?, ?, ?)",
+                (user_id, original_filename, now, now, now),
             )
             return int(cur.lastrowid)
 
@@ -736,22 +756,23 @@ class Database:
             )
             return row
 
-    def stop_live_session(self, session_id: int, final_task_id: int | None = None) -> bool:
+    def stop_live_session(self, session_id: int, final_task_id: int | None = None, status: str = "stopped") -> bool:
         now = utcnow()
         with self._lock, self._conn:
             cur = self._conn.execute(
-                "UPDATE live_sessions SET status = 'stopped', ended_at = COALESCE(ended_at, ?),"
+                "UPDATE live_sessions SET status = ?, ended_at = COALESCE(ended_at, ?),"
                 " final_task_id = COALESCE(?, final_task_id), summary_in_progress = 0,"
-                " updated_at = ? WHERE id = ? AND status = 'recording'",
-                (now, final_task_id, now, session_id),
+                " updated_at = ? WHERE id = ? AND status IN ('recording', 'stopping')",
+                (status, now, final_task_id, now, session_id),
             )
             return cur.rowcount > 0
 
     def set_live_final_task(self, session_id: int, task_id: int) -> None:
         with self._lock, self._conn:
             self._conn.execute(
-                "UPDATE live_sessions SET final_task_id = ?, updated_at = ? WHERE id = ?",
-                (task_id, utcnow(), session_id),
+                "UPDATE live_sessions SET status = 'stopped', final_task_id = ?,"
+                " ended_at = COALESCE(ended_at, ?), updated_at = ? WHERE id = ?",
+                (task_id, utcnow(), utcnow(), session_id),
             )
 
     def claim_live_chunk(self, worker_id: str, lease_seconds: int) -> sqlite3.Row | None:
@@ -765,7 +786,7 @@ class Database:
                 " WHERE id = ("
                 "   SELECT c.id FROM live_chunks c"
                 "   JOIN live_sessions s ON s.id = c.session_id"
-                "   WHERE s.status = 'recording' AND (c.status = 'pending'"
+                "   WHERE s.status IN ('recording', 'stopping') AND (c.status = 'pending'"
                 "      OR (c.status = 'processing' AND c.lease_until < ?))"
                 "   ORDER BY c.session_id, c.seq LIMIT 1)"
                 " RETURNING id, session_id, seq, started_sec, duration_sec, audio_bytes,"
@@ -838,61 +859,6 @@ class Database:
             self._conn.commit()
             return cur.rowcount > 0
 
-    def claim_due_live_summary(self) -> sqlite3.Row | None:
-        """Pick one recording session whose rolling-summary checkpoint is due.
-        The single scheduler thread is the queue; summary_in_progress is its lock."""
-        now = utcnow()
-        with self._lock, self._conn:
-            cur = self._conn.execute(
-                "UPDATE live_sessions SET summary_in_progress = 1, updated_at = ?"
-                " WHERE id = ("
-                "   SELECT id FROM live_sessions WHERE status = 'recording'"
-                "   AND summary_in_progress = 0 AND summary_next_at IS NOT NULL"
-                "   AND summary_next_at <= ? ORDER BY summary_next_at LIMIT 1)"
-                " RETURNING *",
-                (now, now),
-            )
-            row = cur.fetchone()
-            self._conn.commit()
-        return row
-
-    def finish_live_summary(
-        self,
-        session_id: int,
-        *,
-        version: int,
-        through_chunk: int,
-        next_at: str,
-        summary_text: str | None = None,
-        error: str | None = None,
-        model: str | None = None,
-        clear_error: bool = False,
-    ) -> None:
-        now = utcnow()
-        with self._lock, self._conn:
-            if summary_text is not None:
-                self._conn.execute(
-                    "UPDATE live_sessions SET summary_text = ?, summary_version = ?,"
-                    " summary_through_chunk = ?, summary_updated_at = ?, summary_next_at = ?,"
-                    " summary_in_progress = 0, summary_error = NULL, summary_model = ?,"
-                    " updated_at = ? WHERE id = ?",
-                    (summary_text, version, through_chunk, now, next_at, model, now, session_id),
-                )
-            else:
-                self._conn.execute(
-                    "UPDATE live_sessions SET summary_through_chunk = ?, summary_next_at = ?,"
-                    " summary_in_progress = 0, summary_error = CASE WHEN ? THEN NULL ELSE COALESCE(?, summary_error) END,"
-                    " updated_at = ? WHERE id = ?",
-                    (through_chunk, next_at, 1 if clear_error else 0, error, now, session_id),
-                )
-
-    def latest_live_chunk_seq(self, session_id: int) -> int:
-        with self._lock:
-            row = self._conn.execute(
-                "SELECT COALESCE(MAX(chunk_seq), 0) AS n FROM live_segments WHERE session_id = ?",
-                (session_id,),
-            ).fetchone()
-        return int(row["n"]) if row else 0
 
 
 def json_dumps(obj) -> str:

@@ -385,8 +385,7 @@
 
       <div id="liveCard" class="card hidden">
         <h3>实时转写 <span class="spacer"></span><span id="liveStatus" class="spk-hint"></span></h3>
-        <div id="liveSummary" class="sum-body"></div>
-        <div id="liveSegments" style="margin-top:12px"></div>
+        <div id="liveSegments" style="margin-top:4px"></div>
       </div>
 
       <div id="playerCard" class="card hidden">
@@ -720,12 +719,8 @@ async function pollLive() {
     const s = await api(`/api/live/sessions/${sessionId}`);
     if (sessionId !== liveSessionId) return;   // 停止录音后不要用旧会话覆盖页面
     $("liveCard").classList.remove("hidden");
-    $("liveStatus").textContent = s.status === "recording" ? `录音中 · 已上传 ${s.chunk_count} 段` : "已结束";
-    const sum = s.summary || {};
-    $("liveSummary").innerHTML = sum.text
-      ? renderMdSections(sum.text)
-      : `<p style="color:var(--text-3)">阶段摘要将在会议开始约 1 分钟后生成，之后每 5 分钟更新一次。</p>`;
-    $("liveSegments").innerHTML = (s.segments || []).slice(-120).map(seg =>
+    $("liveStatus").textContent = s.status === "recording" ? `录音中 · 已上传 ${s.chunk_count} 段` : "正在生成最终纪要…";
+    $("liveSegments").innerHTML = (s.segments || []).slice(-160).map(seg =>
       `<div style="display:flex;gap:10px;padding:6px 0;border-bottom:1px solid var(--line)">
         <span class="ts" style="min-width:56px">${fmtTime(seg.start)}</span>
         <span class="spk-chip" style="--c:${spkColor(seg.speaker)}">${escapeHtml(seg.speaker)}</span>
@@ -772,15 +767,19 @@ function stopLiveRecording() {
   clearInterval(liveChunkTimer);
   if (liveProcessor) { try { liveProcessor.disconnect(); } catch (e) {} }
   liveProcessor = null;
-  liveUploadChain = liveUploadChain.then(() => uploadLiveChunk(true));
   if (liveAudioCtx) { try { liveAudioCtx.close(); } catch (e) {} }
   if (liveStream) liveStream.getTracks().forEach(t => t.stop());
   liveAudioCtx = null; liveStream = null;
-  return liveUploadChain.then(async () => {
-    if (!liveSessionId) return;
-    try {
-      const r = await api(`/api/live/sessions/${liveSessionId}/finalize`, {method: "POST"});
-      $("prepInfo").textContent = `录音结束，已生成任务 #${r.task_id}，等待最终转写与纪要…`;
+  const sessionId = liveSessionId;
+  $("prepInfo").classList.remove("hidden");
+  $("prepInfo").textContent = "正在上传播放中的最后一段并生成最终纪要…";
+  // 先停止接收新分块，再等最后一段音频上传完成，最后把已有实时转写直接交给 LLM 生成纪要。
+  liveUploadChain = liveUploadChain
+    .then(() => uploadLiveChunk(true))
+    .then(() => api(`/api/live/sessions/${sessionId}/stop`, {method: "POST", body: JSON.stringify({})}))
+    .then(() => api(`/api/live/sessions/${sessionId}/finalize`, {method: "POST"}));
+  return liveUploadChain.then(async (r) => {
+      $("prepInfo").textContent = `录音结束，已生成任务 #${r.task_id}，正在生成最终纪要…`;
       currentTaskId = r.task_id;
       liveStopping = false;
       clearInterval(livePollTimer); livePollTimer = null;
@@ -788,11 +787,10 @@ function stopLiveRecording() {
       $("liveCard").classList.add("hidden");
       refreshList();
       showTask(r.task_id);
-    } catch (e) {
+    }).catch((e) => {
       liveStopping = false;
-      $("prepInfo").textContent = "录音结束，但最终任务创建失败: " + e.message;
-    }
-  });
+      $("prepInfo").textContent = "录音结束，但生成最终纪要失败: " + e.message;
+    });
 }
 
 $("btnRec").onclick = async () => {
