@@ -265,9 +265,14 @@
   .stage-progress { height:6px; background:var(--panel-3); border-radius:3px; overflow:hidden; margin:16px auto 0; max-width:420px; }
   .stage-progress > div { height:100%; background:var(--accent); border-radius:3px; width:0%; transition:width .3s; }
   .stage-sub { text-align:center; color:var(--text-3); font-size:12.5px; margin-top:8px; }
-  #liveCard { }
-  #liveSegments > div { border-bottom:1px solid var(--line); }
-  #liveSegments > div:last-child { border-bottom:0; }
+  .live-float { position:fixed; right:24px; bottom:24px; z-index:70; width:min(420px, calc(100vw - 32px)); max-height:min(52vh, 520px); display:flex; flex-direction:column; padding:0; margin:0; border-color:var(--accent-ring); box-shadow:var(--shadow-lg); }
+  .live-float-head { display:flex; align-items:center; gap:8px; padding:11px 14px; border-bottom:1px solid var(--line); }
+  .live-float-head h3 { margin:0; font-size:13.5px; }
+  .live-float-head .spk-hint { margin-left:auto; white-space:nowrap; }
+  .live-float-body { overflow-y:auto; padding:4px 14px 12px; min-height:0; }
+  .live-float-body > div { display:flex; gap:9px; padding:7px 0; border-bottom:1px solid var(--line); }
+  .live-float-body > div:last-child { border-bottom:0; }
+  .live-float-body .ts { min-width:50px; cursor:default; }
   .spin { width:15px; height:15px; border:2px solid var(--line-strong); border-top-color:var(--accent); border-radius:50%; animation:rot .8s linear infinite; flex-shrink:0; }
   @keyframes rot { to { transform:rotate(360deg); } }
 
@@ -281,6 +286,7 @@
     .sidebar { border-right:0; border-bottom:1px solid var(--line); max-height:38vh; }
     .content { padding:18px 16px 60px; overflow:visible; }
     .note-title { font-size:19px; flex-basis:100%; }
+    .live-float { right:12px; bottom:12px; width:calc(100vw - 24px); max-height:48vh; }
     .note-actions { width:100%; }
     .whoami { display:none !important; }
     .card { padding:16px 16px; }
@@ -383,11 +389,6 @@
         <div class="stage-sub hidden" id="stageSub"></div>
       </div>
 
-      <div id="liveCard" class="card hidden">
-        <h3>实时转写 <span class="spacer"></span><span id="liveStatus" class="spk-hint"></span></h3>
-        <div id="liveSegments" style="margin-top:4px"></div>
-      </div>
-
       <div id="playerCard" class="card hidden">
         <audio id="player" controls preload="none"></audio>
       </div>
@@ -422,6 +423,15 @@
       </div>
     </div>
   </main>
+</div>
+
+<div id="liveCard" class="card live-float hidden" role="region" aria-label="实时转写悬浮窗">
+  <div class="live-float-head">
+    <h3>实时转写</h3>
+    <span id="liveStatus" class="spk-hint">准备录音…</span>
+    <button id="btnLiveStop" class="btn ghost sm" title="停止实时录音并生成正式纪要">■ 停止录音</button>
+  </div>
+  <div id="liveSegments" class="live-float-body"></div>
 </div>
 
 <script>
@@ -720,12 +730,15 @@ async function pollLive() {
     if (sessionId !== liveSessionId) return;   // 停止录音后不要用旧会话覆盖页面
     $("liveCard").classList.remove("hidden");
     $("liveStatus").textContent = s.status === "recording" ? `录音中 · 已上传 ${s.chunk_count} 段` : "正在生成最终纪要…";
-    $("liveSegments").innerHTML = (s.segments || []).slice(-160).map(seg =>
-      `<div style="display:flex;gap:10px;padding:6px 0;border-bottom:1px solid var(--line)">
-        <span class="ts" style="min-width:56px">${fmtTime(seg.start)}</span>
+    const box = $("liveSegments");
+    const stick = box.scrollHeight - box.scrollTop - box.clientHeight < 48;
+    box.innerHTML = (s.segments || []).slice(-160).map(seg =>
+      `<div>
+        <span class="ts">${fmtTime(seg.start)}</span>
         <span class="spk-chip" style="--c:${spkColor(seg.speaker)}">${escapeHtml(seg.speaker)}</span>
         <span class="seg-text">${escapeHtml(seg.text)}</span>
       </div>`).join("");
+    if (stick) box.scrollTop = box.scrollHeight;
   } catch (e) { /* 轮询失败不打断录音 */ }
 }
 
@@ -815,6 +828,8 @@ function stopLiveRecording() {
   const prior = liveUploadChain.catch(() => {});
   liveUploadChain = Promise.resolve();
   $("btnRec").textContent = "停止中…";
+  $("btnLiveStop").disabled = true;
+  $("btnLiveStop").textContent = "停止中…";
   $("prepInfo").classList.remove("hidden");
   $("prepInfo").textContent = "正在上传最后一段并生成最终纪要…";
 
@@ -833,6 +848,8 @@ function stopLiveRecording() {
     $("liveCard").classList.add("hidden");
     $("btnRec").textContent = "● 录音";
     $("btnRec").classList.remove("rec-on");
+    $("btnLiveStop").disabled = false;
+    $("btnLiveStop").textContent = "■ 停止录音";
     $("recTimer").classList.add("hidden");
     refreshList();
     showTask(r.task_id);
@@ -843,11 +860,15 @@ function stopLiveRecording() {
     clearInterval(livePollTimer); livePollTimer = null;
     $("btnRec").textContent = "● 录音";
     $("btnRec").classList.remove("rec-on");
+    $("btnLiveStop").disabled = false;
+    $("btnLiveStop").textContent = "■ 停止录音";
     $("recTimer").classList.add("hidden");
     $("liveCard").classList.add("hidden");
     $("prepInfo").textContent = "停止未完成，录音输入已关闭: " + e.message;
   });
 }
+
+$("btnLiveStop").onclick = () => stopLiveRecording();
 
 $("btnRec").onclick = async () => {
   if (liveStopping) return;
@@ -889,6 +910,10 @@ $("btnRec").onclick = async () => {
         toast(`已达录音上限 ${REC_HARD_CAP_SEC / 3600} 小时，自动停止并上传`);
       }
     }, 500);
+    $("liveStatus").textContent = "录音中 · 等待首段音频…";
+    $("liveSegments").innerHTML = "";
+    $("btnLiveStop").disabled = false;
+    $("btnLiveStop").textContent = "■ 停止录音";
     liveChunkTimer = setInterval(uploadLiveChunk, LIVE_CHUNK_SEC * 1000);
     livePollTimer = setInterval(pollLive, 2000);
     pollLive();
