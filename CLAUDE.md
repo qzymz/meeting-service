@@ -18,7 +18,7 @@ pip install -r requirements.txt        # fastapi + uvicorn + requests + numpy + 
 python run_server.py --host 0.0.0.0 --port 8000 [--data-dir data] [--worker-key <key>]
 
 # 端到端测试（唯一测试入口，非 pytest；真实服务器子进程 + 假 worker，无需 GPU）
-python test_e2e.py                     # 端口 8912，数据目录用临时目录，含说话人改名/问答/搜索/OAAS 委托/MCP/管理控制台/分享链接/转写进度/标题改名与自动标题 共 159 项 check
+python test_e2e.py                     # 端口 8912，数据目录用临时目录，含说话人改名/问答/搜索/OAAS 委托/MCP/管理控制台/分享链接/转写进度/标题改名/自动标题/准实时录音 共 174 项 check
 
 # 模型端 worker（GPU 机器，需先在同一 venv 安装 MOSS-Transcribe-Diarize）
 python -m worker.main --server http://<host>:8000 --worker-key <key> [--once]
@@ -31,6 +31,12 @@ bash deploy/deploy.sh status|logs|restart|stop|update
 无 lint/format 配置。代码风格：Python 3.10+（用 `X | None` 语法）、stdlib 优先（认证、JSON、SQLite 均无额外依赖）、模块级 docstring 说明职责。
 
 ## 架构
+
+### 准实时录音（v2.0）
+
+- 网页/组件录音不再整段录完后上传，而是 AudioContext PCM 每约 20 秒生成独立 16k WAV 分块，`POST /api/live/sessions` 建会话、`POST /api/live/sessions/{id}/chunks` 幂等上传；浏览器内存不随时长增长，旧 2 小时硬上限改为可配置软上限。
+- `live_sessions` / `live_chunks` / `live_segments` 表；worker 先 `POST /worker/live/claim` 领取直播分块，逐块识别并追加 `live_segments`，跨块复用声纹对齐；普通上传队列保留为后备。
+- 阶段摘要由单后台线程按「首次 1 分钟、之后每 5 分钟」领取（`MTD_LIVE_FIRST_SUMMARY_SECONDS` / `MTD_LIVE_SUMMARY_INTERVAL_SECONDS`），把上一版摘要 + 新增转写交给 `refine._llm_live_summary`；版本/时间戳防旧结果覆盖；结束录音 `POST /api/live/sessions/{id}/finalize` 合并 WAV 分块到真实任务，正式转写和最终纪要仍走原 `pending → processing → refining → ready` 流程。
 
 ### 任务状态机（server/db.py，唯一真相源）
 

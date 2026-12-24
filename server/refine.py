@@ -32,8 +32,19 @@ TITLE_PROMPT = (
     "不要引号、句号、Markdown 或解释。标题应准确概括会议主题。\n\n会议纪要：\n\n"
 )
 
+LIVE_SUMMARY_PROMPT = (
+    "你是一名会议记录员。下面是这场会议截至目前已经转写的内容（可能尚未结束）。"
+    "请生成一份简洁、可持续更新的阶段性会议纪要，使用中文，结构如下：\n"
+    "## 当前纪要\n按主题归纳目前讨论的要点\n\n"
+    "## 关键决定\n目前明确达成的决定（如无写「暂无」）\n\n"
+    "## 待办事项\n- 事项（负责人，如有）\n\n"
+    "如果提供了上一版摘要和新转写片段，请基于上一版摘要整合新增内容，避免遗漏和重复。"
+    "只依据转写内容总结，不要编造。\n\n{previous}转写记录：\n\n{payload}"
+)
+
 DEFAULT_MAX_CHARS = 24000
 QA_MAX_PAYLOAD_CHARS = 12000
+LIVE_SUMMARY_MAX_CHARS = 12000
 
 
 def _truncate(text: str, max_chars: int) -> str:
@@ -142,6 +153,34 @@ def _llm_title(summary_text: str) -> str:
     title = title.strip().strip("\"'“”‘’ ")
     title = re.sub(r"[。.!！?？]+$", "", title).strip()
     return title[:60]
+
+
+def live_summary_text(segments: list[dict], previous: str | None = None,
+                      max_chars: int | None = None) -> str:
+    """Format live segments into a compact transcript for the rolling summary prompt."""
+    names = {}
+    lines = []
+    for seg in segments:
+        start = float(seg.get("start", 0) or 0)
+        speaker = seg.get("speaker", "?")
+        text = str(seg.get("text", "") or "").strip()
+        if not text:
+            continue
+        lines.append(f"[{_fmt_ts(start)}][{speaker}]{text}")
+    body = "\n".join(lines)
+    limit = max_chars or int(os.environ.get("MTD_LIVE_SUMMARY_MAX_CHARS", str(LIVE_SUMMARY_MAX_CHARS)))
+    if len(body) > limit:
+        body = _truncate(body, limit)
+    previous_block = ""
+    if previous and previous.strip():
+        previous_block = "上一版摘要：\n" + previous.strip() + "\n\n本次新增转写记录：\n"
+    return body, previous_block
+
+
+def _llm_live_summary(segments: list[dict], previous: str | None = None) -> str:
+    body, previous_block = live_summary_text(segments, previous)
+    prompt = LIVE_SUMMARY_PROMPT.format(previous=previous_block, payload=body)
+    return _llm_chat(prompt)
 
 
 # ------------------------------------------------------------------ Q&A

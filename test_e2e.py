@@ -41,6 +41,7 @@ SERVER = None
 PASSED = 0
 MOCK_LLM_PORT = 8911
 MOCK_SUMMARY = "MOCK_MINUTES_OK: 会议要点已生成。"
+MOCK_LIVE_SUMMARY = "## 当前纪要\nMOCK_LIVE_OK 实时阶段摘要"
 MOCK_TITLE = "MOCK 自动会议标题"
 mock_llm_state = {"last_prompt": "", "requests": []}
 
@@ -68,6 +69,8 @@ class _MockLLMHandler(BaseHTTPRequestHandler):
                 self.wfile.write(payload)
                 return
             content = MOCK_TITLE
+        elif "阶段性会议纪要" in prompt:
+            content = MOCK_LIVE_SUMMARY
         else:
             content = MOCK_SUMMARY
         payload = json.dumps(
@@ -119,6 +122,8 @@ def start_server():
         MTD_LLM_API_KEY="mock-key",
         MTD_LLM_MODEL="mock-model",
         MTD_ADMIN_USERS="admin1",   # 独立账号模式的管理员名单
+        MTD_LIVE_FIRST_SUMMARY_SECONDS="1",
+        MTD_LIVE_SUMMARY_INTERVAL_SECONDS="1",
     )
     SERVER = subprocess.Popen(
         [
@@ -554,6 +559,74 @@ def run_tests():
     check("rerun prompt used real names", any("张帆" in p for p in mock_llm_state["requests"]), str(mock_llm_state["requests"][-2:])[:120])
     check("stats carry names", r["summary"]["stats"]["speakers"][0].get("name") == "张帆")
     check("manual title preserved on refine rerun", r["display_name"] == "预算会" and r["filename"] == "预算会", json.dumps(r)[:200])
+
+    # -- 准实时录音：分块上传 -> worker 认领 -> 转写追加 -> 滚动摘要 ---------
+    print("[live recording]")
+    r = requests.post(f"{BASE}/api/live/sessions", headers=AUTH, json={"filename": "live.wav"})
+    check("live session created", r.status_code == 200 and r.json().get("session_id"), r.text[:120])
+    live_id = r.json()["session_id"]
+    chunk_wav = make_wav(2)
+    r = requests.post(
+        f"{BASE}/api/live/sessions/{live_id}/chunks",
+        params={"seq": 1, "started_sec": 0, "duration_sec": 2},
+        headers=AUTH, data=chunk_wav,
+    )
+    check("live chunk uploaded", r.status_code == 200 and r.json()["seq"] == 1, r.text[:120])
+    # 幂等：同一 seq 重试不会创建第二条分块
+    r = requests.post(
+        f"{BASE}/api/live/sessions/{live_id}/chunks",
+        params={"seq": 1, "started_sec": 0, "duration_sec": 2},
+        headers=AUTH, data=chunk_wav,
+    )
+    check("live chunk upload idempotent", r.status_code == 200)
+    r = requests.post(f"{BASE}/worker/live/claim", params={"worker_id": "wlive"}, headers=WKEY)
+    live_chunk = r.json().get("chunk")
+    check("worker claims live chunk", live_chunk and live_chunk["session_id"] == live_id and live_chunk["seq"] == 1, r.text[:160])
+    r = requests.get(f"{BASE}{live_chunk['download_url']}", headers=WKEY)
+    check("live chunk download", r.status_code == 200 and r.content == chunk_wav)
+    r = requests.post(
+        f"{BASE}/worker/live/chunks/{live_chunk['id']}/result",
+        headers=WKEY,
+        json={
+            "segments": [
+                {"start": 0.2, "end": 1.4, "speaker": "S01", "text": "这是实时转写第一段。"},
+            ],
+            "transcript_json": {"text": "这是实时转写第一段。"},
+            "worker_meta": {"mode": "live"},
+        },
+    )
+    check("live chunk result accepted", r.status_code == 200, r.text[:120])
+    r = requests.get(f"{BASE}/api/live/sessions/{live_id}", headers=AUTH).json()
+    check("live transcript appended", len(r["segments"]) == 1 and r["segments"][0]["text"] == "这是实时转写第一段。", json.dumps(r["segments"])[:200])
+    check("live chunk count", r["chunk_count"] == 1 and r["chunks"][0]["status"] == "done", json.dumps(r.get("chunks"))[:160])
+    # 滚动摘要：配置为 1 秒首刷，等待后台队列写入
+    deadline = time.time() + 6
+    live_summary = None
+    while time.time() < deadline:
+        live_summary = requests.get(f"{BASE}/api/live/sessions/{live_id}", headers=AUTH).json()["summary"]
+        if live_summary.get("text"):
+            break
+        time.sleep(0.3)
+    check("live rolling summary generated", live_summary and MOCK_LIVE_SUMMARY in (live_summary.get("text") or ""),
+          json.dumps(live_summary, ensure_ascii=False)[:240])
+    check("live summary version tracked", live_summary.get("version", 0) >= 1 and live_summary.get("through_chunk") == 1)
+    r = requests.post(f"{BASE}/api/live/sessions/{live_id}/finalize", headers=AUTH)
+    check("live session finalize creates task", r.status_code == 200 and r.json().get("task_id"), r.text[:160])
+    final_task_id = r.json()["task_id"]
+    r = requests.get(f"{BASE}/api/live/sessions/{live_id}", headers=AUTH).json()
+    check("live session stopped after finalize", r["status"] == "stopped" and r["final_task_id"] == final_task_id,
+          json.dumps({k: r.get(k) for k in ("status", "final_task_id")}))
+    r = requests.get(f"{BASE}/api/tasks/{final_task_id}", headers=AUTH).json()
+    check("final task queued from live chunks", r["status"] == "pending" and r["duration_sec"] and r["duration_sec"] >= 1.5,
+          json.dumps({k: r.get(k) for k in ("status", "duration_sec", "size_bytes")}))
+    r = requests.post(
+        f"{BASE}/api/live/sessions/{live_id}/chunks",
+        params={"seq": 2, "started_sec": 2, "duration_sec": 2},
+        headers=AUTH, data=chunk_wav,
+    )
+    check("stopped live session rejects chunks", r.status_code == 409, r.text[:120])
+    r = requests.get(f"{BASE}/api/live/sessions/{live_id}", headers={"Authorization": f"Bearer {other_tok}"})
+    check("cross-user live session forbidden", r.status_code == 403)
 
     print("[ask]")
     r = requests.post(f"{BASE}/api/tasks/{task5}/ask", headers=AUTH, json={"question": "预算是多少？"})

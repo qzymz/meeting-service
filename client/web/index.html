@@ -153,7 +153,8 @@
   /* 状态标签：色点 + 文字，识别不单靠颜色 */
   .pill { display:inline-flex; align-items:center; gap:6px; height:21px; padding:0 9px 0 8px; border-radius:6px; font-size:11.5px; font-weight:550; white-space:nowrap; }
   .pill::before { content:""; width:6px; height:6px; border-radius:50%; background:currentColor; flex-shrink:0; }
-  .pill.pending { background:var(--panel-3); color:var(--text-2); }
+  .pill.pending, .pill.preparing { background:var(--panel-3); color:var(--text-2); }
+  .pill.preparing::before { animation:blink 1.3s ease-in-out infinite; }
   .pill.processing { background:var(--accent-weak); color:var(--accent); }
   .pill.refining { background:var(--warn-weak); color:var(--warn); }
   .pill.ready { background:var(--ok-weak); color:var(--ok); }
@@ -264,6 +265,9 @@
   .stage-progress { height:6px; background:var(--panel-3); border-radius:3px; overflow:hidden; margin:16px auto 0; max-width:420px; }
   .stage-progress > div { height:100%; background:var(--accent); border-radius:3px; width:0%; transition:width .3s; }
   .stage-sub { text-align:center; color:var(--text-3); font-size:12.5px; margin-top:8px; }
+  #liveCard { }
+  #liveSegments > div { border-bottom:1px solid var(--line); }
+  #liveSegments > div:last-child { border-bottom:0; }
   .spin { width:15px; height:15px; border:2px solid var(--line-strong); border-top-color:var(--accent); border-radius:50%; animation:rot .8s linear infinite; flex-shrink:0; }
   @keyframes rot { to { transform:rotate(360deg); } }
 
@@ -379,6 +383,12 @@
         <div class="stage-sub hidden" id="stageSub"></div>
       </div>
 
+      <div id="liveCard" class="card hidden">
+        <h3>实时转写 <span class="spacer"></span><span id="liveStatus" class="spk-hint"></span></h3>
+        <div id="liveSummary" class="sum-body"></div>
+        <div id="liveSegments" style="margin-top:12px"></div>
+      </div>
+
       <div id="playerCard" class="card hidden">
         <audio id="player" controls preload="none"></audio>
       </div>
@@ -427,15 +437,18 @@ let tasks = [];              // cached list
 let currentTaskId = null;    // detail being shown
 let pollTimer = null;
 let mediaRecorder = null, recChunks = [], recStartTime = 0, recTimerId = null;
+let liveSessionId = null, liveStream = null, liveAudioCtx = null, liveProcessor = null;
+let livePcm = [], liveSampleRate = 16000, liveSeq = 0, liveUploadedSamples = 0, liveUploadChain = Promise.resolve();
+let livePollTimer = null, liveChunkTimer = null, liveStopping = false;
 
-const STATUS_LABEL = {pending:"排队中", processing:"模型转写中", refining:"整理纪要中", ready:"已完成", failed:"失败"};
-const STAGE_TEXT = {pending:"排队等待 GPU worker 认领…（worker 不在线时会一直排队）", processing:"模型转写中，约 1 分钟音频需 10~30 秒…", refining:"LLM 正在整理会议纪要…"};
+const STATUS_LABEL = {pending:"排队中", preparing:"合并录音中", processing:"模型转写中", refining:"整理纪要中", ready:"已完成", failed:"失败"};
+const STAGE_TEXT = {pending:"排队等待 GPU worker 认领…（worker 不在线时会一直排队）", preparing:"正在合并录音分块…", processing:"模型转写中，约 1 分钟音频需 10~30 秒…", refining:"LLM 正在整理会议纪要…"};
 const SPK_COLORS = [1, 2, 3, 4, 5, 6, 7, 8].map(n => `var(--spk-${n})`);   // 色值在 CSS 令牌里，深浅色各一套
-// 长音频防护：超过 CONVERT_MAX_SEC 的录音不做浏览器内整段解码转 WAV（1 小时音频
-// 峰值内存 >1GB 会直接崩页且录音全丢），改为直传原始压缩文件，由 worker 端
-// PyAV/ffmpeg 解码。录音硬上限 REC_HARD_CAP_SEC 到点自动停止。
+// 长音频防护：短音频浏览器内整段解码转 WAV；实时录音走分块上传，内存不再随
+// 会议时长增长，因此取消旧的 2 小时硬上限（仅保留可配置的软上限兜底）。
 const CONVERT_MAX_SEC = 600;
-const REC_HARD_CAP_SEC = 7200;
+const REC_HARD_CAP_SEC = 14400;
+const LIVE_CHUNK_SEC = 20;
 
 const $ = (id) => document.getElementById(id);
 
@@ -668,28 +681,148 @@ $("fileInput").onchange = (e) => {
 };
 
 // -------------------------------------------------------------- recorder
+// 准实时录音：AudioWorklet/PCM 每约 20 秒封装为独立 16k WAV 分块上传；
+// 浏览器不再把整场会议攒在内存里（因此取消旧的 2 小时硬上限）。
+function livePcmToWav(parts, sampleRate) {
+  let total = 0;
+  for (const p of parts) total += p.length;
+  const dataLen = total * 2;
+  const header = new ArrayBuffer(44);
+  const v = new DataView(header);
+  const ws = (o, s) => { for (let i = 0; i < s.length; i++) v.setUint8(o + i, s.charCodeAt(i)); };
+  ws(0, "RIFF"); v.setUint32(4, 36 + dataLen, true); ws(8, "WAVEfmt ");
+  v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+  v.setUint32(24, sampleRate, true); v.setUint32(28, sampleRate * 2, true);
+  v.setUint16(32, 2, true); v.setUint16(34, 16, true); ws(36, "data");
+  v.setUint32(40, dataLen, true);
+  const out = new Int16Array(total);
+  let off = 0;
+  for (const p of parts) {
+    for (let i = 0; i < p.length; i++) {
+      const s = Math.max(-1, Math.min(1, p[i]));
+      out[off + i] = s < 0 ? s * 0x8000 : s * 0x7fff;
+    }
+    off += p.length;
+  }
+  return new Blob([header, out.buffer], {type: "audio/wav"});
+}
+
+function renderLive() {
+  const card = $("liveCard");
+  if (!livePollTimer && !liveStopping) { card.classList.add("hidden"); return; }
+  card.classList.remove("hidden");
+}
+
+async function pollLive() {
+  if (!liveSessionId) return;
+  const sessionId = liveSessionId;
+  try {
+    const s = await api(`/api/live/sessions/${sessionId}`);
+    if (sessionId !== liveSessionId) return;   // 停止录音后不要用旧会话覆盖页面
+    $("liveCard").classList.remove("hidden");
+    $("liveStatus").textContent = s.status === "recording" ? `录音中 · 已上传 ${s.chunk_count} 段` : "已结束";
+    const sum = s.summary || {};
+    $("liveSummary").innerHTML = sum.text
+      ? renderMdSections(sum.text)
+      : `<p style="color:var(--text-3)">阶段摘要将在会议开始约 1 分钟后生成，之后每 5 分钟更新一次。</p>`;
+    $("liveSegments").innerHTML = (s.segments || []).slice(-120).map(seg =>
+      `<div style="display:flex;gap:10px;padding:6px 0;border-bottom:1px solid var(--line)">
+        <span class="ts" style="min-width:56px">${fmtTime(seg.start)}</span>
+        <span class="spk-chip" style="--c:${spkColor(seg.speaker)}">${escapeHtml(seg.speaker)}</span>
+        <span class="seg-text">${escapeHtml(seg.text)}</span>
+      </div>`).join("");
+  } catch (e) { /* 轮询失败不打断录音 */ }
+}
+
+async function uploadLiveChunk(force) {
+  if (!liveSessionId || !livePcm.length) return;
+  if (liveStopping && !force) return;
+  if (liveAudioCtx && liveAudioCtx.state === "suspended") return;
+  const parts = livePcm; livePcm = [];
+  const chunk = livePcmToWav(parts, liveSampleRate);
+  const seq = ++liveSeq;
+  const totalSamples = parts.reduce((n, p) => n + p.length, 0);
+  const started = liveUploadedSamples / liveSampleRate;
+  const dur = totalSamples / liveSampleRate;
+  liveUploadedSamples += totalSamples;
+  const doUpload = async () => {
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      try {
+        const resp = await fetch(`${API}/api/live/sessions/${liveSessionId}/chunks?seq=${seq}&started_sec=${started.toFixed(3)}&duration_sec=${dur.toFixed(3)}`, {
+          method: "POST",
+          headers: {"Authorization": "Bearer " + token, "Content-Type": "audio/wav"},
+          body: chunk,
+        });
+        if (!resp.ok) throw new Error(await resp.text());
+        return;
+      } catch (e) {
+        if (attempt === 3) toast(`直播分块 ${seq} 上传失败，录音继续…`);
+        else await new Promise(r => setTimeout(r, 800 * attempt));
+      }
+    }
+  };
+  const wait = liveUploadChain.then(doUpload);
+  liveUploadChain = wait;
+  return wait;
+}
+
+function stopLiveRecording() {
+  if (liveStopping) return;
+  liveStopping = true;
+  clearInterval(liveChunkTimer);
+  if (liveProcessor) { try { liveProcessor.disconnect(); } catch (e) {} }
+  liveProcessor = null;
+  liveUploadChain = liveUploadChain.then(() => uploadLiveChunk(true));
+  if (liveAudioCtx) { try { liveAudioCtx.close(); } catch (e) {} }
+  if (liveStream) liveStream.getTracks().forEach(t => t.stop());
+  liveAudioCtx = null; liveStream = null;
+  return liveUploadChain.then(async () => {
+    if (!liveSessionId) return;
+    try {
+      const r = await api(`/api/live/sessions/${liveSessionId}/finalize`, {method: "POST"});
+      $("prepInfo").textContent = `录音结束，已生成任务 #${r.task_id}，等待最终转写与纪要…`;
+      currentTaskId = r.task_id;
+      liveStopping = false;
+      clearInterval(livePollTimer); livePollTimer = null;
+      liveSessionId = null;
+      $("liveCard").classList.add("hidden");
+      refreshList();
+      showTask(r.task_id);
+    } catch (e) {
+      liveStopping = false;
+      $("prepInfo").textContent = "录音结束，但最终任务创建失败: " + e.message;
+    }
+  });
+}
+
 $("btnRec").onclick = async () => {
-  if (mediaRecorder && mediaRecorder.state === "recording") { mediaRecorder.stop(); return; }
+  if (liveStopping) return;
+  if (liveSessionId) { stopLiveRecording(); return; }
   try {
     const stream = await navigator.mediaDevices.getUserMedia({audio: true});
-    const mime = MediaRecorder.isTypeSupported("audio/webm;codecs=opus") ? "audio/webm;codecs=opus" : "";
-    mediaRecorder = mime ? new MediaRecorder(stream, {mimeType: mime}) : new MediaRecorder(stream);
-    recChunks = [];
-    mediaRecorder.ondataavailable = (e) => e.data.size && recChunks.push(e.data);
-    mediaRecorder.onstop = () => {
-      stream.getTracks().forEach(t => t.stop());
-      clearInterval(recTimerId);
-      $("recTimer").classList.add("hidden");
-      $("btnRec").textContent = "● 录音";
-      $("btnRec").classList.remove("rec-on");
-      const blob = new Blob(recChunks, {type: mediaRecorder.mimeType});
-      const elapsed = (Date.now() - recStartTime) / 1000;
-      const ext = blob.type.includes("webm") ? "webm" : "m4a";
-      // 文件名用本地时间（toISOString 是 UTC，上午 10 点录的会显示 02）
-      const now = new Date(), p = n => String(n).padStart(2, "0");
-      handleMedia(blob, `录音_${now.getFullYear()}-${p(now.getMonth() + 1)}-${p(now.getDate())}-${p(now.getHours())}-${p(now.getMinutes())}-${p(now.getSeconds())}.${ext}`, elapsed);
+    const AC = window.AudioContext || window.webkitAudioContext;
+    const ctx = new AC();
+    await ctx.resume();
+    const now = new Date(), p = n => String(n).padStart(2, "0");
+    const name = `录音_${now.getFullYear()}-${p(now.getMonth() + 1)}-${p(now.getDate())}-${p(now.getHours())}-${p(now.getMinutes())}-${p(now.getSeconds())}.wav`;
+    const created = await api("/api/live/sessions", {method: "POST", body: JSON.stringify({filename: name})});
+    liveSessionId = created.session_id;
+    liveStream = stream; liveAudioCtx = ctx; liveSampleRate = 16000;
+    livePcm = []; liveSeq = 0; liveUploadedSamples = 0; liveStopping = false; liveUploadChain = Promise.resolve();
+    const source = ctx.createMediaStreamSource(stream);
+    const processor = ctx.createScriptProcessor(4096, 1, 1);
+    processor.onaudioprocess = (ev) => {
+      if (liveStopping) return;
+      const input = ev.inputBuffer.getChannelData(0);
+      // 降采样到 16k（每个输出样本取输入块的对应位置）
+      const ratio = ctx.sampleRate / 16000;
+      const out = new Float32Array(Math.floor(input.length / ratio));
+      for (let i = 0; i < out.length; i++) out[i] = input[Math.floor(i * ratio)];
+      livePcm.push(out);
     };
-    mediaRecorder.start(1000);
+    source.connect(processor);
+    processor.connect(ctx.destination);
+    liveProcessor = processor;
     recStartTime = Date.now();
     $("recTimer").classList.remove("hidden");
     $("btnRec").textContent = "■ 停止";
@@ -697,17 +830,21 @@ $("btnRec").onclick = async () => {
     recTimerId = setInterval(() => {
       const s = Math.floor((Date.now() - recStartTime) / 1000);
       $("recTimer").innerHTML = `<span class="rec-dot"></span>${String(Math.floor(s / 60)).padStart(2, "0")}:${String(s % 60).padStart(2, "0")}`;
-      if (s >= REC_HARD_CAP_SEC && mediaRecorder.state === "recording") {
-        mediaRecorder.stop();   // 到硬上限自动收尾，避免无限累积内存
+      if (s >= REC_HARD_CAP_SEC && liveSessionId) {
+        stopLiveRecording();
         toast(`已达录音上限 ${REC_HARD_CAP_SEC / 3600} 小时，自动停止并上传`);
       }
     }, 500);
+    liveChunkTimer = setInterval(uploadLiveChunk, LIVE_CHUNK_SEC * 1000);
+    livePollTimer = setInterval(pollLive, 2000);
+    pollLive();
+    $("liveCard").classList.remove("hidden");
   } catch (e) { alert("无法访问麦克风: " + e.message); }
 };
 
 // 录音中 / 上传中关页面会丢掉一切——拦一道
 window.addEventListener("beforeunload", (e) => {
-  const recording = mediaRecorder && mediaRecorder.state === "recording";
+  const recording = !!liveSessionId;
   const uploading = !$("upProgress").classList.contains("hidden");
   if (recording || uploading) { e.preventDefault(); e.returnValue = ""; }
 });

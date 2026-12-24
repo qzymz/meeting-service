@@ -438,10 +438,139 @@ class Worker:
             if audio_path is not None:
                 audio_path.unlink(missing_ok=True)
 
+    def _claim_live(self):
+        resp = requests.post(
+            f"{self.server}/worker/live/claim",
+            params={"worker_id": self.worker_id},
+            headers=self._headers(),
+            timeout=30,
+        )
+        resp.raise_for_status()
+        return resp.json().get("chunk")
+
+    def _download_live_chunk(self, chunk) -> Path:
+        path = self.work_dir / f"live_s{chunk['session_id']}_{chunk['seq']}.wav"
+        part = path.with_suffix(path.suffix + ".part")
+        headers = dict(self._headers(), **{"Connection": "close"})
+        with requests.get(
+            f"{self.server}{chunk['download_url']}",
+            headers=headers,
+            stream=True,
+            timeout=(15, 180),
+        ) as resp:
+            resp.raise_for_status()
+            with open(part, "wb") as fh:
+                for block in resp.iter_content(chunk_size=1 << 20):
+                    fh.write(block)
+        part.replace(path)
+        return path
+
+    def process_live_chunk(self, chunk) -> None:
+        """Transcribe one live audio block, applying speaker alignment across blocks."""
+        chunk_id = chunk["id"]
+        session_id = chunk["session_id"]
+        path = None
+        try:
+            path = self._download_live_chunk(chunk)
+            self._progress_task_id = None
+            duration = chunk.get("duration_sec") or self._probe_duration(path) or 30.0
+            max_new_tokens = self.max_new_tokens or max(2048, min(16384, int(duration * 18)))
+            model, processor, device, dtype = self._ensure_model()
+            messages = build_transcription_messages(str(path), prompt=self.prompt)
+            result = generate_transcription(
+                model, processor, messages,
+                max_new_tokens=max_new_tokens, do_sample=False,
+                device=device, dtype=dtype,
+            )
+            started = float(chunk.get("started_sec") or 0)
+            segments = [
+                {
+                    "start": seg.start + started,
+                    "end": seg.end + started,
+                    "speaker": seg.speaker,
+                    "text": seg.text,
+                }
+                for seg in parse_transcript(result["text"])
+            ]
+            # Cross-chunk speaker alignment: keep a per-session aligner alive
+            # while chunks of one session arrive in sequence.
+            aligner = getattr(self, "_live_aligners", {}).get(session_id)
+            if aligner is None:
+                aligner = SpeakerAligner(self.align_threshold)
+                if not hasattr(self, "_live_aligners"):
+                    self._live_aligners = {}
+                self._live_aligners[session_id] = aligner
+            embed_fn = self._embedder()
+            if embed_fn and segments:
+                wave = load_audio_item(str(path), sampling_rate=16000)
+                local: dict[str, list[tuple[float, float]]] = {}
+                for seg in segments:
+                    local.setdefault(seg["speaker"], []).append(
+                        (seg["start"] - started, seg["end"] - started)
+                    )
+                local_emb = {}
+                for spk, spans in local.items():
+                    try:
+                        emb = embed_fn(wave, spans)
+                    except Exception:
+                        emb = None
+                    if emb is not None:
+                        local_emb[spk] = emb
+                mapping = aligner.add_chunk(local_emb) if local_emb else {}
+                used = {}
+                for seg in segments:
+                    local_spk = seg["speaker"]
+                    global_spk = mapping.get(local_spk)
+                    if global_spk is None:
+                        if local_spk not in used:
+                            used[local_spk] = f"S{len(aligner.centroids) + len(used) + 1:02d}"
+                        global_spk = used[local_spk]
+                    seg["speaker"] = global_spk
+            meta = {
+                "model": self.model_id,
+                "device": str(device),
+                "mode": "live",
+                "generated_tokens": result["generated_tokens"],
+            }
+            resp = requests.post(
+                f"{self.server}/worker/live/chunks/{chunk_id}/result",
+                headers=self._headers(),
+                json={
+                    "segments": segments,
+                    "transcript_json": {"text": result["text"]},
+                    "worker_meta": meta,
+                },
+                timeout=60,
+            )
+            resp.raise_for_status()
+            LOGGER.info("live chunk %s/%s done: %d segments", session_id, chunk["seq"], len(segments))
+        except Exception as exc:
+            LOGGER.exception("live chunk %s failed", chunk_id)
+            try:
+                requests.post(
+                    f"{self.server}/worker/live/chunks/{chunk_id}/failure",
+                    headers=self._headers(),
+                    json={"error": f"{type(exc).__name__}: {exc}"},
+                    timeout=30,
+                )
+            except Exception:
+                LOGGER.exception("failed to report live chunk failure")
+        finally:
+            if path is not None:
+                path.unlink(missing_ok=True)
+
     def run(self):
         LOGGER.info("worker %s polling %s every %ds", self.worker_id, self.server, self.poll_interval)
         while True:
             try:
+                # Priority: live blocks first so an active recording stays
+                # near-real-time; fall back to the ordinary upload queue.
+                live = self._claim_live()
+                if live:
+                    self.process_live_chunk(live)
+                    if self.once:
+                        return
+                    continue
                 task = self._claim()
                 if task:
                     self.process_task(task)
