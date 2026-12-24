@@ -266,9 +266,14 @@
   .stage-progress > div { height:100%; background:var(--accent); border-radius:3px; width:0%; transition:width .3s; }
   .stage-sub { text-align:center; color:var(--text-3); font-size:12.5px; margin-top:8px; }
   .live-float { position:fixed; right:24px; bottom:24px; z-index:70; width:min(420px, calc(100vw - 32px)); max-height:min(52vh, 520px); display:flex; flex-direction:column; padding:0; margin:0; border-color:var(--accent-ring); box-shadow:var(--shadow-lg); }
-  .live-float-head { display:flex; align-items:center; gap:8px; padding:11px 14px; border-bottom:1px solid var(--line); }
-  .live-float-head h3 { margin:0; font-size:13.5px; }
-  .live-float-head .spk-hint { margin-left:auto; white-space:nowrap; }
+  .live-float-head { display:flex; align-items:center; gap:8px; padding:11px 14px; border-bottom:1px solid var(--line); cursor:grab; user-select:none; touch-action:none; }
+  .live-float-head:active { cursor:grabbing; }
+  .live-float-head h3 { margin:0; font-size:13.5px; flex-shrink:0; }
+  .live-float-head .spk-hint { margin-left:auto; white-space:nowrap; pointer-events:none; overflow:hidden; text-overflow:ellipsis; }
+  .live-float-head .btn { flex-shrink:0; }
+  .live-float.collapsed .live-float-head { border-bottom:0; }
+  .live-float.collapsed .live-float-body { display:none; }
+  .live-float-head .btn.ghost { color:var(--text-2); background:var(--panel-2); }
   .live-float-body { overflow-y:auto; padding:4px 14px 12px; min-height:0; }
   .live-float-body > div { display:flex; gap:9px; padding:7px 0; border-bottom:1px solid var(--line); }
   .live-float-body > div:last-child { border-bottom:0; }
@@ -426,9 +431,10 @@
 </div>
 
 <div id="liveCard" class="card live-float hidden" role="region" aria-label="实时转写悬浮窗">
-  <div class="live-float-head">
+  <div class="live-float-head" id="liveDragHandle">
     <h3>实时转写</h3>
     <span id="liveStatus" class="spk-hint">准备录音…</span>
+    <button id="btnLiveToggle" class="btn ghost sm" title="折叠/展开实时转写" aria-label="折叠或展开实时转写">收起</button>
     <button id="btnLiveStop" class="btn ghost sm" title="停止实时录音并生成正式纪要">■ 停止录音</button>
   </div>
   <div id="liveSegments" class="live-float-body"></div>
@@ -449,6 +455,8 @@ let mediaRecorder = null, recChunks = [], recStartTime = 0, recTimerId = null;
 let liveSessionId = null, liveStream = null, liveAudioCtx = null, liveProcessor = null;
 let livePcm = [], liveSampleRate = 16000, liveSeq = 0, liveUploadedSamples = 0, liveUploadChain = Promise.resolve();
 let livePollTimer = null, liveChunkTimer = null, liveStopping = false;
+let livePos = null, liveCollapsed = false;
+const LIVE_POS_KEY = "mtd_live_pos", LIVE_COLLAPSED_KEY = "mtd_live_collapsed";
 
 const STATUS_LABEL = {pending:"排队中", preparing:"合并录音中", processing:"模型转写中", refining:"整理纪要中", ready:"已完成", failed:"失败"};
 const STAGE_TEXT = {pending:"排队等待 GPU worker 认领…（worker 不在线时会一直排队）", preparing:"正在合并录音分块…", processing:"模型转写中，约 1 分钟音频需 10~30 秒…", refining:"LLM 正在整理会议纪要…"};
@@ -716,10 +724,76 @@ function livePcmToWav(parts, sampleRate) {
   return new Blob([header, out.buffer], {type: "audio/wav"});
 }
 
+function clampLivePos(left, top) {
+  const card = $("liveCard");
+  const rect = card.getBoundingClientRect();
+  const maxLeft = Math.max(0, window.innerWidth - rect.width);
+  const maxTop = Math.max(0, window.innerHeight - rect.height);
+  return {left: Math.min(Math.max(0, left), maxLeft), top: Math.min(Math.max(0, top), maxTop)};
+}
+
+function applyLiveLayout() {
+  const card = $("liveCard");
+  if (!card) return;
+  card.classList.toggle("collapsed", liveCollapsed);
+  if ($("btnLiveToggle")) $("btnLiveToggle").textContent = liveCollapsed ? "展开" : "收起";
+  if (livePos) {
+    const pos = clampLivePos(livePos.left, livePos.top);
+    livePos = pos;
+    card.style.left = pos.left + "px"; card.style.top = pos.top + "px";
+    card.style.right = "auto"; card.style.bottom = "auto";
+  }
+}
+
+function toggleLiveCollapse() {
+  liveCollapsed = !liveCollapsed;
+  try { localStorage.setItem(LIVE_COLLAPSED_KEY, liveCollapsed ? "1" : "0"); } catch (e) {}
+  applyLiveLayout();
+}
+
+(function initLiveWindow() {
+  try {
+    const savedCollapsed = localStorage.getItem(LIVE_COLLAPSED_KEY) === "1";
+    liveCollapsed = savedCollapsed;
+    const saved = JSON.parse(localStorage.getItem(LIVE_POS_KEY) || "null");
+    if (saved && Number.isFinite(saved.left) && Number.isFinite(saved.top)) livePos = {left: saved.left, top: saved.top};
+  } catch (e) { livePos = null; liveCollapsed = false; }
+  const card = $("liveCard"), handle = $("liveDragHandle"), toggle = $("btnLiveToggle"), stop = $("btnLiveStop");
+  if (!card || !handle) return;
+  let drag = null;
+  handle.addEventListener("pointerdown", (ev) => {
+    if (ev.target.closest("button")) return;
+    const rect = card.getBoundingClientRect();
+    drag = {id: ev.pointerId, dx: ev.clientX - rect.left, dy: ev.clientY - rect.top};
+    try { handle.setPointerCapture(ev.pointerId); } catch (e) {}
+    ev.preventDefault();
+  });
+  handle.addEventListener("pointermove", (ev) => {
+    if (!drag || ev.pointerId !== drag.id) return;
+    livePos = clampLivePos(ev.clientX - drag.dx, ev.clientY - drag.dy);
+    card.style.left = livePos.left + "px"; card.style.top = livePos.top + "px";
+    card.style.right = "auto"; card.style.bottom = "auto";
+  });
+  const endDrag = (ev) => {
+    if (!drag || ev.pointerId !== drag.id) return;
+    try { handle.releasePointerCapture(ev.pointerId); } catch (e) {}
+    drag = null;
+    if (livePos) try { localStorage.setItem(LIVE_POS_KEY, JSON.stringify(livePos)); } catch (e) {}
+  };
+  handle.addEventListener("pointerup", endDrag);
+  handle.addEventListener("pointercancel", endDrag);
+  toggle.onclick = toggleLiveCollapse;
+  stop.addEventListener("pointerdown", (ev) => ev.stopPropagation());
+  toggle.addEventListener("pointerdown", (ev) => ev.stopPropagation());
+  applyLiveLayout();
+  window.addEventListener("resize", () => { applyLiveLayout(); });
+})();
+
 function renderLive() {
   const card = $("liveCard");
   if (!livePollTimer && !liveStopping) { card.classList.add("hidden"); return; }
   card.classList.remove("hidden");
+  applyLiveLayout();
 }
 
 async function pollLive() {
@@ -729,6 +803,7 @@ async function pollLive() {
     const s = await api(`/api/live/sessions/${sessionId}`);
     if (sessionId !== liveSessionId) return;   // 停止录音后不要用旧会话覆盖页面
     $("liveCard").classList.remove("hidden");
+    applyLiveLayout();
     $("liveStatus").textContent = s.status === "recording" ? `录音中 · 已上传 ${s.chunk_count} 段` : "正在生成最终纪要…";
     const box = $("liveSegments");
     const stick = box.scrollHeight - box.scrollTop - box.clientHeight < 48;
@@ -918,6 +993,7 @@ $("btnRec").onclick = async () => {
     livePollTimer = setInterval(pollLive, 2000);
     pollLive();
     $("liveCard").classList.remove("hidden");
+    applyLiveLayout();
   } catch (e) { alert("无法访问麦克风: " + e.message); }
 };
 
