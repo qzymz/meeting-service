@@ -586,8 +586,8 @@ def create_app() -> FastAPI:
         user: dict = Depends(current_user),
     ):
         row = _live_or_404(session_id, user)
-        if row["status"] != "recording":
-            raise HTTPException(409, f"Live session is '{row['status']}', only recording accepts chunks")
+        if row["status"] not in ("recording", "stopping"):
+            raise HTTPException(409, f"Live session is '{row['status']}', only recording/stopping accepts chunks")
         if duration_sec is not None and duration_sec > settings.live_max_seconds:
             raise HTTPException(400, "录音时长超过上限")
         path = storage.live_chunk_path(session_id, seq)
@@ -625,7 +625,7 @@ def create_app() -> FastAPI:
         if row["status"] == "stopped" and row["final_task_id"]:
             return {"session_id": session_id, "task_id": row["final_task_id"]}
         if row["status"] == "recording":
-            db.stop_live_session(session_id)
+            db.stop_live_session(session_id, status="stopping")
         deadline = time.time() + max(0, settings.live_finalize_wait_seconds)
         while time.time() < deadline:
             chunks_now = db.get_live_chunks(session_id)
